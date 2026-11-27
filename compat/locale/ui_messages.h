@@ -345,5 +345,13 @@ static inline const wchar_t* GesherUiText(enum GesherUiLanguage lang, const char
   if (strcmp(key, "cp_remove_account_title") == 0) return lang == GESHER_UI_HE ? L"\u05d4\u05e1\u05e8\u05ea \u05d7\u05e9\u05d1\u05d5\u05df" : L"Remove Account";
   if (strcmp(key, "cp_remove_account_confirm") == 0) return lang == GESHER_UI_HE ? L"\u05dc\u05d4\u05e1\u05d9\u05e8 \u05d0\u05ea \u05d4\u05d7\u05e9\u05d1\u05d5\u05df {0} ({1}) \u05de\u05d2\u05e9\u05e8? \u05d0\u05e4\u05dc\u05d9\u05e7\u05e6\u05d9\u05d5\u05ea \u05d4\u05de\u05e9\u05ea\u05de\u05e9\u05d5\u05ea \u05d1\u05d7\u05e9\u05d1\u05d5\u05df \u05d6\u05d4 \u05d9\u05ea\u05e0\u05ea\u05e7\u05d5 \u05de\u05de\u05e0\u05d5." : L"Remove account {0} ({1}) from Gesher? Apps using this account will be signed out.";
   if (strcmp(key, "cp_remove_account_failed") == 0) return lang == GESHER_UI_HE ? L"\u05dc\u05d0 \u05e0\u05d9\u05ea\u05df \u05dc\u05d4\u05e1\u05d9\u05e8 \u05d0\u05ea \u05d4\u05d7\u05e9\u05d1\u05d5\u05df {0}." : L"Could not remove account {0}.";
+  if (strcmp(key, "fingerprint_window_title") == 0) return lang == GESHER_UI_HE ? L"\u05d2\u05e9\u05e8 \u2014 \u05d8\u05d1\u05d9\u05e2\u05ea \u05d0\u05e6\u05d1\u05e2" : L"Gesher \u2014 fingerprint";
+  if (strcmp(key, "fingerprint_touch") == 0) return lang == GESHER_UI_HE ? L"\u05d2\u05e2 \u05d1\u05d7\u05d9\u05d9\u05e9\u05df \u05d8\u05d1\u05d9\u05e2\u05ea \u05d4\u05d0\u05e6\u05d1\u05e2" : L"Touch the fingerprint sensor";
+  if (strcmp(key, "fingerprint_not_recognized") == 0) return lang == GESHER_UI_HE ? L"\u05dc\u05d0 \u05d6\u05d5\u05d4\u05d4. \u05e0\u05e1\u05d4 \u05e9\u05d5\u05d1." : L"Not recognized. Try again.";
+  if (strcmp(key, "fingerprint_bad_capture") == 0) return lang == GESHER_UI_HE ? L"\u05d4\u05e8\u05dd \u05d0\u05ea \u05d4\u05d0\u05e6\u05d1\u05e2 \u05d5\u05d2\u05e2 \u05e9\u05d5\u05d1 \u05d1\u05d7\u05d9\u05d9\u05e9\u05df." : L"Lift your finger and touch the sensor again.";
+  if (strcmp(key, "fingerprint_verified") == 0) return lang == GESHER_UI_HE ? L"\u05d0\u05d5\u05de\u05ea" : L"Verified";
+  if (strcmp(key, "fingerprint_lockout") == 0) return lang == GESHER_UI_HE ? L"\u05d9\u05d5\u05ea\u05e8 \u05de\u05d3\u05d9 \u05e0\u05d9\u05e1\u05d9\u05d5\u05e0\u05d5\u05ea. \u05e0\u05e1\u05d4 \u05e9\u05d5\u05d1 \u05de\u05d0\u05d5\u05d7\u05e8 \u05d9\u05d5\u05ea\u05e8." : L"Too many attempts. Try again later.";
+  if (strcmp(key, "fingerprint_use_credential") == 0) return lang == GESHER_UI_HE ? L"\u05e9\u05d9\u05de\u05d5\u05e9 \u05d1-PIN" : L"Use PIN";
+  if (strcmp(key, "fingerprint_cancel") == 0) return lang == GESHER_UI_HE ? L"\u05d1\u05d9\u05d8\u05d5\u05dc" : L"Cancel";
   return L"";
 }

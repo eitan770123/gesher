@@ -362,13 +362,14 @@ public final class Services {
                 android.app.trust.ITrustManager.class, new DeviceServices.TrustService());
         services.put(Context.TRUST_SERVICE, trust.asBinder());
         // auth: BiometricManager and BiometricPrompt (ADR 0091). AOSP registers it on every
-        // device; no biometric sensor, the device credential as trust reports it. A
-        // credential is confirmed by Windows Hello (WindowsHello, null without its natives);
-        // while trust reports no secure device, no prompt reaches it.
+        // device. The one biometric sensor is the PC's fingerprint reader, Class 2, through
+        // the Windows Biometric Framework (WindowsFingerprint, ADR 0095; null without its
+        // natives). A credential is confirmed by Windows Hello (WindowsHello, null without
+        // its natives); while trust reports no secure device, no prompt reaches it.
         services.put(Context.AUTH_SERVICE, StandIn.of(
                 android.hardware.biometrics.IAuthService.class,
                 new AuthService(new AuthServiceHost(am, atm, pm, trust.asInterface()),
-                        WindowsHello.create())).asBinder());
+                        WindowsHello.create(), WindowsFingerprint.create())).asBinder());
         services.put(Context.SHORTCUT_SERVICE, StandIn.of(
                 android.content.pm.IShortcutService.class,
                 new DeviceServices.ShortcutService(pm, am.callers())).asBinder());
