@@ -37,7 +37,7 @@ import java.util.List;
  * or not, so this service is always registered. Windows Hello's verifier does not say
  * whether a biometric or the PIN was used and binds no key, so it is never a biometric
  * sensor. The one biometric sensor is the PC's fingerprint reader through the Windows
- * Biometric Framework ({@link WindowsFingerprintBackend}, ADR 0095): a fingerprint match
+ * Biometric Framework ({@link WindowsFingerprintBackend}, ADR 0098): a fingerprint match
  * of the signed-in Windows user, BIOMETRIC_WEAK (Class 2), never STRONG. The answers are
  * those of AOSP's PreAuthInfo: with no reader (or no backend), biometrics are
  * {@code BIOMETRIC_ERROR_NO_HARDWARE}; a request that needs STRONG finds the WEAK sensor
@@ -93,7 +93,7 @@ public final class AuthService extends IAuthService.Default {
     private static final int CREDENTIAL_NOT_ENROLLED = 9;
     private static final int MANDATORY_BIOMETRIC_UNAVAILABLE_ERROR = 13;
 
-    /** The fingerprint reader's strength: Class 2, as it binds no key (ADR 0095). */
+    /** The fingerprint reader's strength: Class 2, as it binds no key (ADR 0098). */
     static final int FINGERPRINT_STRENGTH = Authenticators.BIOMETRIC_WEAK;
     /** AOSP's fingerprint timed lockout (LockoutFrameworkImpl): 30 s after it is hit. */
     static final long LOCKOUT_MS = 30_000;
@@ -430,7 +430,7 @@ public final class AuthService extends IAuthService.Default {
     }
 
     /**
-     * The fingerprint prompt (ADR 0095), offering the device credential when it is eligible.
+     * The fingerprint prompt (ADR 0098), offering the device credential when it is eligible.
      * As on a phone, the prompt is the system's, not the app's.
      */
     private void startFingerprint(Session session, boolean credentialEligible) {
@@ -638,7 +638,7 @@ public final class AuthService extends IAuthService.Default {
         }
     }
 
-    /** Windows' fingerprint result → BiometricConstants (ADR 0095), apart from success/negative. */
+    /** Windows' fingerprint result → BiometricConstants (ADR 0098), apart from success/negative. */
     static int toFingerprintError(int result) {
         switch (result) {
             case WindowsFingerprintBackend.USER_CANCELED:

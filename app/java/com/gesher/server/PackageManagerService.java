@@ -1279,7 +1279,7 @@ public final class PackageManagerService extends IPackageManager.Default {
         } catch (LinkageError e) {
             // No runtime natives (a host JVM loading the class): no hardware to report.
         }
-        // A fingerprint reader the Windows Biometric Framework uses (ADR 0095), enrolled or
+        // A fingerprint reader the Windows Biometric Framework uses (ADR 0098), enrolled or
         // not: AuthService's Class 2 sensor. WindowsFingerprint.create is null without natives.
         WindowsFingerprint reader = WindowsFingerprint.create();
         addFingerprintFeature(FEATURES, reader == null ? WindowsFingerprintBackend.NO_HARDWARE
@@ -1295,7 +1295,7 @@ public final class PackageManagerService extends IPackageManager.Default {
 
     /**
      * FEATURE_FINGERPRINT when Windows has a fingerprint reader the Windows Biometric
-     * Framework can use (ADR 0095). As on Android, it names the hardware, so it is there
+     * Framework can use (ADR 0098). As on Android, it names the hardware, so it is there
      * before the user enrolls a finger; it is not there when the reader cannot be queried.
      */
     static void addFingerprintFeature(

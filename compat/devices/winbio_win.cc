@@ -1,6 +1,6 @@
 // Copyright (C) 2026 The Gesher Authors
 // SPDX-License-Identifier: Apache-2.0
-// Gesher (devices track, ADR 0095): fingerprint verification through the
+// Gesher (devices track, ADR 0098): fingerprint verification through the
 // Windows Biometric Framework, behind the system server's own prompt.
 //
 // Built with -UNOGDI (devices.cmake): the prompt is a GDI dialog in Gesher's

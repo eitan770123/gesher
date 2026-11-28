@@ -5,7 +5,7 @@
 package com.gesher.server;
 
 /**
- * What {@link AuthService} asks of the PC's fingerprint reader (ADR 0095): whether the
+ * What {@link AuthService} asks of the PC's fingerprint reader (ADR 0098): whether the
  * signed-in Windows user has a fingerprint enrolled, and a fingerprint verification.
  *
  * <p>Unlike {@link WindowsHelloBackend}, whose verifier may be satisfied by a PIN and does
@@ -14,7 +14,7 @@ package com.gesher.server;
  * reader matched a fingerprint enrolled for the signed-in Windows account, never a PIN.
  * That is what Android's BIOMETRIC_WEAK (Class 2) fingerprint authenticator reports. It
  * binds no key, so it is never offered as BIOMETRIC_STRONG and never confirms a
- * CryptoObject (ADR 0095).
+ * CryptoObject (ADR 0098).
  *
  * <p>The system server shows the prompt itself (as SystemUI does on a phone), owned by
  * the requesting app's foreground window: the Windows Biometric Framework gives samples

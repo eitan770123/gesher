@@ -1,6 +1,6 @@
 // Copyright (C) 2026 The Gesher Authors
 // SPDX-License-Identifier: Apache-2.0
-// Gesher (devices track, ADR 0095): the PC's fingerprint reader through the
+// Gesher (devices track, ADR 0098): the PC's fingerprint reader through the
 // Windows Biometric Framework, for com.gesher.server.WindowsFingerprint.
 //
 // The framework gives samples of the system pool only to the process whose

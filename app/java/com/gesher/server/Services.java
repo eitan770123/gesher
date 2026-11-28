@@ -363,7 +363,7 @@ public final class Services {
         services.put(Context.TRUST_SERVICE, trust.asBinder());
         // auth: BiometricManager and BiometricPrompt (ADR 0091). AOSP registers it on every
         // device. The one biometric sensor is the PC's fingerprint reader, Class 2, through
-        // the Windows Biometric Framework (WindowsFingerprint, ADR 0095; null without its
+        // the Windows Biometric Framework (WindowsFingerprint, ADR 0098; null without its
         // natives). A credential is confirmed by Windows Hello (WindowsHello, null without
         // its natives); while trust reports no secure device, no prompt reaches it.
         services.put(Context.AUTH_SERVICE, StandIn.of(

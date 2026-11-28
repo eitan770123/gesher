@@ -1,6 +1,6 @@
 // Copyright (C) 2026 The Gesher Authors
 // SPDX-License-Identifier: Apache-2.0
-// Gesher (devices track, ADR 0095): com.gesher.server.WindowsFingerprint's
+// Gesher (devices track, ADR 0098): com.gesher.server.WindowsFingerprint's
 // natives over winbio_win.h. Registered by register_gesher_devices
 // (devices_jni.cc). No callbacks into Java and no attached native threads:
 // WindowsFingerprint's own daemon thread blocks in nativeNext.

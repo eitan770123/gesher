@@ -29,7 +29,7 @@ target_sources(framework_runtime PRIVATE
   ${CMAKE_SOURCE_DIR}/compat/devices/winbio_jni.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/winbio_win.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/winrt.cc)
-# The fingerprint prompt (ADR 0095) is a GDI dialog in the host-dialog style:
+# The fingerprint prompt (ADR 0098) is a GDI dialog in the host-dialog style:
 # its file needs GDI, which the project's NOGDI hides. winbio.dll is loaded at
 # run time; user32 and gdi32 are the prompt's.
 set_source_files_properties(${CMAKE_SOURCE_DIR}/compat/devices/winbio_win.cc PROPERTIES
