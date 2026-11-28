@@ -1279,6 +1279,11 @@ public final class PackageManagerService extends IPackageManager.Default {
         } catch (LinkageError e) {
             // No runtime natives (a host JVM loading the class): no hardware to report.
         }
+        // A fingerprint reader the Windows Biometric Framework uses (ADR 0095), enrolled or
+        // not: AuthService's Class 2 sensor. WindowsFingerprint.create is null without natives.
+        WindowsFingerprint reader = WindowsFingerprint.create();
+        addFingerprintFeature(FEATURES, reader == null ? WindowsFingerprintBackend.NO_HARDWARE
+                : reader.availability());
         // Telephony only with a cellular modem Windows reported at boot (docs/telephony.md).
         TelephonyService.addTelephonyFeatures(FEATURES, TelephonyService.bootSnapshot());
         // WLAN census bounded to 5 s: a timeout, no wlanapi, a stopped WLAN service or no adapter
@@ -1286,6 +1291,19 @@ public final class PackageManagerService extends IPackageManager.Default {
         addWifiFeature(FEATURES, com.gesher.net.WindowsWifi.hardware());
         // ro.opengles.version, set before app processes start (they may read it).
         glEsVersion();
+    }
+
+    /**
+     * FEATURE_FINGERPRINT when Windows has a fingerprint reader the Windows Biometric
+     * Framework can use (ADR 0095). As on Android, it names the hardware, so it is there
+     * before the user enrolls a finger; it is not there when the reader cannot be queried.
+     */
+    static void addFingerprintFeature(
+            android.util.ArrayMap<String, android.content.pm.FeatureInfo> features, int availability) {
+        if (availability == WindowsFingerprintBackend.AVAILABLE
+                || availability == WindowsFingerprintBackend.NOT_ENROLLED) {
+            addFeature(features, PackageManager.FEATURE_FINGERPRINT);
+        }
     }
 
     /**
