@@ -421,7 +421,8 @@ void PlaceOverOwner(Verification* v) {
   const int w = own.right - own.left, h = own.bottom - own.top;
   int x = owner_rect.left + (owner_rect.right - owner_rect.left - w) / 2;
   int y = owner_rect.top + (owner_rect.bottom - owner_rect.top - h) / 2;
-  MONITORINFO monitor = {sizeof(monitor)};
+  MONITORINFO monitor{};
+  monitor.cbSize = sizeof(monitor);
   if (GetMonitorInfoW(MonitorFromWindow(v->owner, MONITOR_DEFAULTTONEAREST), &monitor)) {
     const RECT& work = monitor.rcWork;
     if (x + w > work.right) x = work.right - w;
