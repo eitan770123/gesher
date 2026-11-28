@@ -531,7 +531,7 @@ public final class AuthServiceContracts {
     }
 
 
-    // --- the fingerprint reader (ADR 0095; test double) ------------------------------------
+    // --- the fingerprint reader (ADR 0098; test double) ------------------------------------
 
     static FakeFingerprint reader;
 

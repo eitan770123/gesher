@@ -5,7 +5,7 @@
 package com.gesher.server;
 
 /**
- * {@link WindowsFingerprintBackend} over the Windows Biometric Framework (ADR 0095;
+ * {@link WindowsFingerprintBackend} over the Windows Biometric Framework (ADR 0098;
  * compat/devices/winbio_jni.cc and winbio_win.cc). The prompt is the system server's own
  * window, owned by the requesting app's foreground window, so the framework gives its
  * fingerprint samples to this process; every result is WinBioVerify's own.
