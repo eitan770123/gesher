@@ -167,6 +167,39 @@ Check 'native libs: SCM_RIGHTS through the descriptor broker from a .so' {
 } @('a read of the ten bytes gets no descriptor', 'the moved end reads the byte before it without a descriptor',
     'unix_rights: all passed', 'unix_rights: all passed (without a broker)', 'elf_load_test all passed')
 
+# Blocking record locks (N36, tests/native/record_lock_wait_contract.inc, which
+# the Linux reference also runs): F_SETLKW/F_OFD_SETLKW wake on unlock, close
+# and owner exit, keep OFD locks across dup, serve waiters in arrival order,
+# fail with EINTR for a signal without SA_RESTART; then two loader processes
+# for a process lock released by its holder's exit, and an EDEADLK cycle.
+Check 'native libs: blocking record locks (F_SETLKW, F_OFD_SETLKW) from a .so, in and across processes' {
+  & "$Dir/elf_load_test.exe" (NoDrive "$Dir/record_lock_wait_test.so")
+  foreach ($pair in @(@('holder', 'waiter'), @('cycle-a', 'cycle-b'))) {
+    # A directory beside the loader's working directory: both loaders and the
+    # guest code name it by the same relative path (as the other .so fixtures do).
+    $shared = 'recordwait-' + [guid]::NewGuid().ToString('N')
+    New-Item -ItemType Directory -Path $shared | Out-Null
+    try {
+      $jobs = foreach ($role in $pair) {
+        $env:GESHER_LOCK_ROLE = $role
+        $env:GESHER_LOCK_DIR = $shared
+        $log = Join-Path $shared "$role.log"
+        Start-Process -FilePath "$Dir/elf_load_test.exe" -ArgumentList (NoDrive "$Dir/record_lock_wait_test.so") `
+          -WorkingDirectory (Get-Location).Path -RedirectStandardOutput $log -PassThru -NoNewWindow
+      }
+      Remove-Item Env:GESHER_LOCK_ROLE, Env:GESHER_LOCK_DIR -ErrorAction SilentlyContinue
+      foreach ($job in $jobs) {
+        if (-not $job.WaitForExit(60000)) { Stop-Process -Id $job.Id -Force -ErrorAction SilentlyContinue }
+      }
+      foreach ($role in $pair) { Get-Content (Join-Path $shared "$role.log") -Raw }
+    } finally {
+      Remove-Item Env:GESHER_LOCK_ROLE, Env:GESHER_LOCK_DIR -ErrorAction SilentlyContinue
+      Remove-Item -Recurse -Force $shared -ErrorAction SilentlyContinue
+    }
+  }
+} @('record_lock_wait: all passed', 'record_lock_wait: role holder passed', 'record_lock_wait: role waiter passed',
+    'record_lock_wait: role cycle-a passed', 'record_lock_wait: role cycle-b passed')
+
 # What getenv returned and what environ pointed at keep their bytes after the
 # variable is putenv()ed, setenv()ed or unsetenv()ed again, as bionic's
 # (mozglue's own getenv reads environ, and it caches one).
@@ -276,7 +309,8 @@ Check 'native libs: gesher-app runs nativeapp.apk; lib/x86_64 loaded from the AP
 
 # The same run's platform checks (tests/apps/nativeapp/jni/nativeapp.cpp):
 # libandroid (an asset read through AAssetManager_fromJava, AAssetDir,
-# AConfiguration, no sensors, ALooper_addFd with a pipe callback and an
+# AConfiguration, the host's sensor inventory (its count depends on the PC's
+# sensors and Gesher's stationary accelerometer), ALooper_addFd with a pipe callback and an
 # eventfd ident on the library's own thread's looper, ALooper_wake, and a pipe
 # on Java's main Looper whose callback the message loop runs) and the libc the
 # shim provides (a socket pair with poll and select, TCP over loopback,
@@ -285,9 +319,19 @@ Check 'native libs: gesher-app runs nativeapp.apk; lib/x86_64 loaded from the AP
 Check 'native libs: gesher-app runs nativeapp.apk; libandroid assets/looper and libc sockets/readdir/std::filesystem/signals from the .so' {
   $global:LASTEXITCODE = $nativeAppExit
   $nativeAppOut
-} @('NativeActivity platform: asset=Hello from an asset, assets=hello.txt, config=ok, sensors=0, looper=ok, mainlooper=armed, socketpair=ok, tcp=ok, getaddrinfo=ok, readdir=a.txt/b.txt/sub, fscanf=ok, filesystem=ok, signals=ok, strftime=ok, sysconf=ok, perfhint=ok',
+} @('NativeActivity platform: asset=Hello from an asset, assets=hello.txt, config=ok, sensors=',
+    ', looper=ok, mainlooper=armed, socketpair=ok, tcp=ok, getaddrinfo=ok, readdir=a.txt/b.txt/sub, fscanf=ok, filesystem=ok, signals=ok, strftime=ok, sysconf=ok, perfhint=ok',
     'NativeActivity main looper: fd callback ran',
     'gesher-app: done')
+Check 'native libs: nativeapp reports the NDK sensor inventory as a non-negative count' {
+  $platformLine = @($nativeAppOut | Where-Object { "$_" -like '*NativeActivity platform:*' }) | Select-Object -First 1
+  $global:LASTEXITCODE = $nativeAppExit
+  if ("$platformLine" -match 'config=ok, sensors=(\d+), looper=ok') {
+    "nativeapp NDK sensor count: $($Matches[1]) (non-negative)"
+  } else {
+    "no non-negative NDK sensor count in: $platformLine"
+  }
+} @('nativeapp NDK sensor count: ')
 
 # The graphics half of the NDK (docs/native-libs.md, "Graphics"; ADR 0023):
 # libglapp.so (tests/apps/glapp/jni/glapp.c) draws into Gesher windows made
@@ -545,6 +589,11 @@ foreach ($device in 'default', 'warp') {
   } (@('egl_context_destroy_test: ok: glUseProgram then draw: thread A''s draw after X''s destruction has its own program''s color',
       'egl_context_destroy_test: ok: draw with the same program: thread A''s draw after X''s destruction has its own program''s color',
       'egl_context_destroy_test: ok: destroying thread has another context current: thread B''s context C still draws',
+      'egl_context_destroy_test: ok: eglTerminate on shared default display: thread A still draws green after thread B called eglTerminate',
+      'egl_context_destroy_test: ok: eglTerminate on shared default display: thread B draws yellow after re-init',
+      'egl_context_destroy_test: ok: last eglTerminate: eglCreateContext is refused with EGL_NOT_INITIALIZED (0x3001)',
+      'egl_context_destroy_test: ok: last eglTerminate: context Y was destroyed by the last eglTerminate',
+      'egl_context_destroy_test: ok: last eglTerminate: the display draws after eglInitialize',
       'egl_context_destroy_test all passed') +
     # The WARP run must really be on WARP, not silently on the default adapter.
     @(if ($device -eq 'warp') { 'gesher EGL: default display: ANGLE, Direct3D 11 WARP device' }))

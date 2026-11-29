@@ -12,17 +12,29 @@
 //  - C11 atomics from four threads (LL/SC through the exclusive monitor);
 //  - va_list: the guest's own variadic wrappers around vsnprintf (AAPCS64
 //    va_list converted to System V), with more than six integer arguments;
+//  - calls of host functions whose arguments or results are more than
+//    scalars in the low half of a register: a binary128 long double, a
+//    struct returned in two registers or through x8, a small struct by
+//    value, and printf-like functions called directly with more variable
+//    arguments than one register bank holds;
 //  - a host function pointer from dlsym called directly by guest code;
 //  - code the guest writes and makes PROT_EXEC itself, in an anonymous mapping
 //    and over a libc string (Facebook's force_dlopen);
 //  - code moved over code that already ran (mremap, MREMAP_FIXED);
 //  - code rewritten after it ran (an in-place hook, IC IVAU), also while
 //    another thread spins in it, and in code only another thread translated;
-//    IC IALLU is SIGILL (GESHER_ARM64_ABI_CRASH).
+//    IC IALLU is SIGILL (GESHER_ARM64_ABI_CRASH);
+//  - a writable, executable mapping moved by mremap; a function another
+//    thread rewrites version after version while several threads call it;
+//    a call of unmapped code is SIGSEGV (GESHER_ARM64_ABI_CRASH).
 
+#include <android/log.h>
+#include <arpa/inet.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <malloc.h>
+#include <math.h>
 #include <netdb.h>
 #include <pthread.h>
 #include <setjmp.h>
@@ -42,6 +54,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <wchar.h>
 
 #include "arm64_perf_kernel.h"
 
@@ -168,6 +181,22 @@ static long raw_svc2(long nr, long a0, long a1) {
   return x0;
 }
 
+static long raw6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+  register long x8 __asm__("x8") = nr;
+  register long x0 __asm__("x0") = a0;
+  register long x1 __asm__("x1") = a1;
+  register long x2 __asm__("x2") = a2;
+  register long x3 __asm__("x3") = a3;
+  register long x4 __asm__("x4") = a4;
+  register long x5 __asm__("x5") = a5;
+  __asm__ volatile("svc #0" : "+r"(x0)
+                   : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
+                   : "memory");
+  return x0;
+}
+
+#include "raw_file_syscall_contract.inc"
+
 static void test_syscall_auxv(void) {
   check("syscall(SYS_gettid) == gettid()", syscall(SYS_gettid) == gettid());
   int word = 0;
@@ -198,6 +227,8 @@ static void test_syscall_auxv(void) {
   check("getauxval(AT_HWCAP): FP, ASIMD; no LSE atomics",
         (hw & 3) == 3 && (hw & (1ul << 8)) == 0);
 }
+
+#include "raw_descriptor_syscall_contract.inc"
 
 // --- atomics ---------------------------------------------------------------------------
 static atomic_int g_counter;
@@ -255,6 +286,165 @@ static void test_va_list(void) {
   ok = strcmp(g_fmt1_buf, "11 12 13 14 15 16 17 18 19") == 0;
   if (!ok) printf("    got '%s'\n", g_fmt1_buf);
   check("vsnprintf: seven integer registers left in the va_list", ok);
+}
+
+// --- the procedure call standard at host calls ------------------------------------------------
+// The functions are called through volatile pointers: the compiler must make
+// the calls (it folds lroundl of a constant and rewrites sprintf otherwise).
+static void check_text(const char* what, const char* got, const char* want) {
+  int ok = strcmp(got, want) == 0;
+  if (!ok) printf("    got '%s', want '%s'\n", got, want);
+  check(what, ok);
+}
+
+static void test_call_abi(void) {
+  // A long double is IEEE binary128, passed and returned in a whole V
+  // register (its sign, exponent and top of the significand are the high
+  // 64 bits).
+  long (*volatile lroundl_fn)(long double) = lroundl;
+  long long (*volatile llroundl_fn)(long double) = llroundl;
+  long double (*volatile strtold_fn)(const char*, char**) = strtold;
+  double (*volatile nexttoward_fn)(double, long double) = nexttoward;
+  check("lroundl(2.5L): a binary128 argument in v0", lroundl_fn(2.5L) == 3);
+  check("llroundl(-1234567.5L)", llroundl_fn(-1234567.5L) == -1234568LL);
+  check("lroundl(strtold(\"41.75\")): a binary128 result and argument",
+        lroundl_fn(strtold_fn("41.75", NULL)) == 42);
+  check("nexttoward(1.0, 2.0L): a binary128 second argument", nexttoward_fn(1.0, 2.0L) > 1.0);
+  // Only the high 64 bits of these long doubles differ from 1.0L's and from
+  // each other's: the direction comes from the half a 64-bit copy would drop.
+  check("nexttoward(1.0, 0.5L) and (1.0, 4.0L): the high half decides",
+        nexttoward_fn(1.0, 0.5L) < 1.0 && nexttoward_fn(1.0, 4.0L) > 1.0 &&
+            nexttoward_fn(-1.0, -4.0L) < -1.0);
+
+  // A struct of two integers comes back in x0 and x1; one of ten in memory
+  // whose address the caller passes in x8.
+  div_t (*volatile div_fn)(int, int) = div;
+  ldiv_t (*volatile ldiv_fn)(long, long) = ldiv;
+  lldiv_t (*volatile lldiv_fn)(long long, long long) = lldiv;
+  div_t d = div_fn(47, 5);
+  ldiv_t ld = ldiv_fn(-9000000007L, 1000000000L);
+  lldiv_t lld = lldiv_fn(123456789012345LL, 1000LL);
+  check("div: an 8-byte struct result", d.quot == 9 && d.rem == 2);
+  check("ldiv: a 16-byte struct result in x0 and x1", ld.quot == -9 && ld.rem == -7);
+  check("lldiv: a 16-byte struct result in x0 and x1",
+        lld.quot == 123456789012LL && lld.rem == 345);
+  struct mallinfo (*volatile mallinfo_fn)(void) = mallinfo;
+  struct mallinfo info;
+  memset(&info, 0xA5, sizeof(info));
+  void* block = malloc(100000);
+  info = mallinfo_fn();
+  check("mallinfo: an 80-byte struct result through x8",
+        block != NULL && info.arena == 0 && info.uordblks >= 100000 &&
+            info.uordblks < ((size_t)1 << 44) && info.hblkhd >= info.uordblks);
+  free(block);
+  // A 4-byte struct argument by value is in x0.
+  char* (*volatile inet_ntoa_fn)(struct in_addr) = inet_ntoa;
+  struct in_addr address = {htonl(0xC0A80117u)};
+  check_text("inet_ntoa: a small struct argument by value", inet_ntoa_fn(address),
+             "192.168.1.23");
+
+  // printf-like functions called directly. AAPCS64 passes a variable
+  // argument as it would a named one: integers in x0-x7, floating point in
+  // v0-v7, the rest on the stack in argument order. The ninth double is on
+  // the stack whether or not the integer registers are used up.
+  int (*volatile snprintf_fn)(char*, size_t, const char*, ...) = snprintf;
+  int (*volatile sprintf_fn)(char*, const char*, ...) = sprintf;
+  int (*volatile asprintf_fn)(char**, const char*, ...) = asprintf;
+  int (*volatile swprintf_fn)(wchar_t*, size_t, const wchar_t*, ...) = swprintf;
+  char buf[512];
+  snprintf_fn(buf, sizeof(buf), "%.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f", 1.0, 2.0,
+              3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0);
+  check_text("snprintf: ten doubles, no integers", buf,
+             "1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0");
+  snprintf_fn(buf, sizeof(buf), "%d %.1f %d %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %d", 1,
+              1.5, 2, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5, 10.5, 3);
+  check_text("snprintf: doubles overflow before the integer registers do", buf,
+             "1 1.5 2 2.5 3.5 4.5 5.5 6.5 7.5 8.5 9.5 10.5 3");
+  sprintf_fn(buf, "%d %d %d %d %d %d %d %d|%.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f", 1, 2, 3,
+             4, 5, 6, 7, 8, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5);
+  check_text("sprintf: integers and doubles both overflow", buf,
+             "1 2 3 4 5 6 7 8|1.5 2.5 3.5 4.5 5.5 6.5 7.5 8.5 9.5");
+  snprintf_fn(buf, sizeof(buf), "%.2Lf|%d|%.1f", 1.25L, 7, 0.5);
+  check_text("snprintf: a long double variable argument in a register", buf, "1.25|7|0.5");
+  snprintf_fn(buf, sizeof(buf), "%.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f|%.2Lf|%d|%.1f", 1.0, 2.0,
+              3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 2.75L, 9, 9.5);
+  check_text("snprintf: a long double on the stack, 16-byte aligned", buf,
+             "1 2 3 4 5 6 7 8|2.75|9|9.5");
+#define ABI_TEN_FORMAT "%d %d %d %d %d %d %d %d %d %d"
+#define ABI_TEN_VALUES 1, 2, 3, 4, 5, 6, 7, 8, 9, 10
+  snprintf_fn(buf, sizeof(buf),
+              ABI_TEN_FORMAT " " ABI_TEN_FORMAT " " ABI_TEN_FORMAT " " ABI_TEN_FORMAT,
+              ABI_TEN_VALUES, ABI_TEN_VALUES, ABI_TEN_VALUES, ABI_TEN_VALUES);
+  check_text("snprintf: forty integers, thirty-five of them on the stack", buf,
+             "1 2 3 4 5 6 7 8 9 10 1 2 3 4 5 6 7 8 9 10 1 2 3 4 5 6 7 8 9 10 1 2 3 4 5 6 7 8 9 10");
+#undef ABI_TEN_VALUES
+#undef ABI_TEN_FORMAT
+  // After eight doubles in registers, a ninth takes one 8-byte stack slot;
+  // the long double after it starts at the next 16-byte boundary.
+  snprintf_fn(buf, sizeof(buf), "%.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f|%.1f|%.2Lf|%d", 1.0, 2.0,
+              3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.5, 3.25L, 11);
+  check_text("snprintf: a long double on the stack after an odd 8-byte slot", buf,
+             "1 2 3 4 5 6 7 8|9.5|3.25|11");
+  // The other printf-like functions go the same way; each with nine doubles.
+#define ABI_NINE_FORMAT "%.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f"
+#define ABI_NINE_VALUES 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5
+#define ABI_NINE_TEXT "1.5 2.5 3.5 4.5 5.5 6.5 7.5 8.5 9.5"
+  int (*volatile fprintf_fn)(FILE*, const char*, ...) = fprintf;
+  int (*volatile dprintf_fn)(int, const char*, ...) = dprintf;
+  int (*volatile printf_fn)(const char*, ...) = printf;
+  int (*volatile log_fn)(int, const char*, const char*, ...) = __android_log_print;
+  int (*volatile sprintf_chk_fn)(char*, int, size_t, const char*, ...) =
+      (int (*)(char*, int, size_t, const char*, ...))dlsym(RTLD_DEFAULT, "__sprintf_chk");
+  int (*volatile snprintf_chk_fn)(char*, size_t, int, size_t, const char*, ...) =
+      (int (*)(char*, size_t, int, size_t, const char*, ...))dlsym(RTLD_DEFAULT, "__snprintf_chk");
+  FILE* file = tmpfile();
+  int file_ok = file != NULL && fprintf_fn(file, "%s " ABI_NINE_FORMAT, "f", ABI_NINE_VALUES) == 37;
+  memset(buf, 0, sizeof(buf));
+  if (file != NULL) {
+    rewind(file);
+    file_ok = file_ok && fread(buf, 1, sizeof(buf) - 1, file) == 37;
+    fclose(file);
+  }
+  check("fprintf: nine doubles after a string", file_ok && strcmp(buf, "f " ABI_NINE_TEXT) == 0);
+  int fds[2];
+  int pipe_ok = pipe(fds) == 0;
+  memset(buf, 0, sizeof(buf));
+  if (pipe_ok) {
+    pipe_ok = dprintf_fn(fds[1], ABI_NINE_FORMAT "|%d", ABI_NINE_VALUES, 5) == 37 &&
+              read(fds[0], buf, sizeof(buf) - 1) == 37;
+    close(fds[0]);
+    close(fds[1]);
+  }
+  check("dprintf: nine doubles and an integer", pipe_ok && strcmp(buf, ABI_NINE_TEXT "|5") == 0);
+  check("__sprintf_chk: nine doubles",
+        sprintf_chk_fn != NULL &&
+            sprintf_chk_fn(buf, 0, sizeof(buf), ABI_NINE_FORMAT, ABI_NINE_VALUES) == 35 &&
+            strcmp(buf, ABI_NINE_TEXT) == 0);
+  check("__snprintf_chk: nine doubles",
+        snprintf_chk_fn != NULL &&
+            snprintf_chk_fn(buf, sizeof(buf), 0, sizeof(buf), ABI_NINE_FORMAT, ABI_NINE_VALUES) ==
+                35 &&
+            strcmp(buf, ABI_NINE_TEXT) == 0);
+  // These write where the test cannot read back: the count each returns is
+  // that of the text it formatted.
+  check("printf: nine doubles (its count)", printf_fn("    " ABI_NINE_FORMAT "\n", ABI_NINE_VALUES) == 40);
+  check("__android_log_print: nine doubles are formatted",
+        log_fn(ANDROID_LOG_INFO, "arm64_abi_test", ABI_NINE_FORMAT, ABI_NINE_VALUES) > 0);
+#undef ABI_NINE_TEXT
+#undef ABI_NINE_VALUES
+#undef ABI_NINE_FORMAT
+  char* allocated = NULL;
+  int length = asprintf_fn(&allocated, "%s %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f", "nine",
+                           1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5);
+  check("asprintf: nine doubles after a string",
+        length == 40 && allocated != NULL &&
+            strcmp(allocated, "nine 1.5 2.5 3.5 4.5 5.5 6.5 7.5 8.5 9.5") == 0);
+  free(allocated);
+  wchar_t wide[128];
+  int wide_length = swprintf_fn(wide, 128, L"%.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f|%d", 1.5,
+                                2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5, 4);
+  check("swprintf: nine doubles and an integer",
+        wide_length == 37 && wcscmp(wide, L"1.5 2.5 3.5 4.5 5.5 6.5 7.5 8.5 9.5|4") == 0);
 }
 
 // --- a host function pointer called directly ---------------------------------------------------
@@ -420,6 +610,29 @@ static void test_moved_code(void) {
   check("mremap of an unmapped range fails with EFAULT",
         moved == spare && syscall(SYS_mremap, code, page, page, 0) == -1 && errno == EFAULT);
   munmap(moved == spare ? moved : code, page);
+
+  // A mapping keeps its protection when it moves: a JIT's writable,
+  // executable buffer is executable at its new address, and a rewrite there
+  // (IC IVAU) runs.
+  uint32_t* jit = mmap(NULL, page, PROT_READ | PROT_WRITE | PROT_EXEC,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  spare = mmap(NULL, page, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ok = jit != MAP_FAILED && spare != MAP_FAILED;
+  if (ok) {
+    jit[0] = 0x52800120;  // mov w0, #9
+    jit[1] = 0xD65F03C0;  // ret
+    __builtin___clear_cache((char*)jit, (char*)(jit + 2));
+    ok = call_code(jit) == 9;
+  }
+  moved = ok ? mremap(jit, page, page, MREMAP_MAYMOVE | MREMAP_FIXED, spare) : MAP_FAILED;
+  check("moved code: a writable, executable mapping runs after a move",
+        moved == spare && call_code(moved) == 9);
+  if (moved == spare) {
+    moved[0] = 0x52800140;  // mov w0, #10
+    __builtin___clear_cache((char*)moved, (char*)(moved + 1));
+    check("moved code: a rewrite at the new address runs", call_code(moved) == 10);
+    munmap(moved, page);
+  }
 }
 
 // Another thread rewrites code this one is running in a loop that never
@@ -510,13 +723,150 @@ static void test_rewritten_code_translated_by_other_thread(void) {
   munmap(routed_code, page);
 }
 
+// A JIT that keeps patching a function (store, IC IVAU, ISB: version after
+// version) while other threads call it. A caller that reads the published
+// version (stored after that version's __builtin___clear_cache returned) and
+// then synchronizes (ISB) must run that version or a later one, and never go
+// back to an older one: IC IVAU reached every thread's translations.
+enum { kJitVersions = 2000, kJitCallers = 3 };
+static uint32_t* jit_code;
+static atomic_uint jit_published;
+static atomic_int jit_stop, jit_stale;
+static atomic_ulong jit_calls;
+
+static void* jit_caller(void* arg) {
+  (void)arg;
+  unsigned last = 1;
+  while (!atomic_load(&jit_stop)) {
+    unsigned expected = atomic_load(&jit_published);
+    __asm__ volatile("isb" ::: "memory");
+    unsigned r = (unsigned)call_code(jit_code);
+    if (r < expected || r < last || r > kJitVersions) atomic_fetch_add(&jit_stale, 1);
+    last = r;
+    atomic_fetch_add(&jit_calls, 1);
+  }
+  return NULL;
+}
+
+static void test_code_patched_under_callers(void) {
+  long page = sysconf(_SC_PAGESIZE);
+  jit_code = mmap(NULL, page, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  check("mmap for code patched under its callers", jit_code != MAP_FAILED);
+  if (jit_code == MAP_FAILED) return;
+  jit_code[0] = 0x52800020;  // mov w0, #1
+  jit_code[1] = 0xD65F03C0;  // ret
+  __builtin___clear_cache((char*)jit_code, (char*)(jit_code + 2));
+  atomic_store(&jit_published, 1);
+  pthread_t callers[kJitCallers];
+  int started = 0;
+  for (; started < kJitCallers; ++started) {
+    if (pthread_create(&callers[started], NULL, jit_caller, NULL) != 0) break;
+  }
+  struct timespec ms = {0, 1000000};
+  for (int i = 0; i < 20000 && atomic_load(&jit_calls) < 1000; ++i) nanosleep(&ms, NULL);
+  for (unsigned version = 2; version <= kJitVersions; ++version) {
+    jit_code[0] = 0x52800000 | (version << 5);  // mov w0, #version
+    __builtin___clear_cache((char*)jit_code, (char*)(jit_code + 1));
+    atomic_store(&jit_published, version);
+    if ((version & 0x7F) == 0) nanosleep(&ms, NULL);  // callers run between versions too
+  }
+  atomic_store(&jit_stop, 1);
+  for (int i = 0; i < started; ++i) pthread_join(callers[i], NULL);
+  check("patched code: every caller thread ran", started == kJitCallers && atomic_load(&jit_calls) >= 1000);
+  check("patched code: no caller ran a version older than the published one",
+        atomic_load(&jit_stale) == 0 && call_code(jit_code) == kJitVersions);
+  munmap(jit_code, page);
+}
+
+// munmap of part of a mapping, by the libc function and by the raw syscall
+// (svc #0): the pages next to it keep running, and the unmapped page's
+// address runs what the guest maps there next.
+static long raw_munmap(void* addr, size_t len) {
+  register long x8 __asm__("x8") = SYS_munmap;
+  register long x0 __asm__("x0") = (long)addr;
+  register long x1 __asm__("x1") = (long)len;
+  __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1) : "memory");
+  return x0;
+}
+
+static void test_partly_unmapped_code(void) {
+  long page = sysconf(_SC_PAGESIZE);
+  for (int raw = 0; raw < 2; ++raw) {
+    uint32_t* code = mmap(NULL, 3 * page, PROT_READ | PROT_WRITE | PROT_EXEC,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (code == MAP_FAILED) {
+      check("mmap for partly unmapped code", 0);
+      return;
+    }
+    for (int i = 0; i < 3; ++i) {
+      code[i * page / 4] = 0x52800000 | ((uint32_t)(i + 1) << 5);  // mov w0, #i+1
+      code[i * page / 4 + 1] = 0xD65F03C0;                         // ret
+    }
+    __builtin___clear_cache((char*)code, (char*)code + 3 * page);
+    uint32_t* middle = code + page / 4;
+    int v1 = call_code(code), v2 = call_code(middle), v3 = call_code(code + 2 * page / 4);
+    if (v1 != 1 || v2 != 2 || v3 != 3) printf("    ran %d %d %d\n", v1, v2, v3);
+    int ok = v1 == 1 && v2 == 2 && v3 == 3;
+    long unmapped = !ok ? -1 : raw ? raw_munmap(middle, page) : munmap(middle, page);
+    if (!ok || unmapped != 0) printf("    before %d, munmap %ld\n", ok, unmapped);
+    ok = ok && unmapped == 0;
+    int first = ok ? call_code(code) : -1, third = ok ? call_code(code + 2 * page / 4) : -1;
+    if (first != 1 || third != 3) printf("    first %d, third %d\n", first, third);
+    check(raw ? "partly unmapped code (svc): the neighbours still run"
+              : "partly unmapped code (munmap): the neighbours still run",
+          first == 1 && third == 3);
+    // Not yet executable, written without IC IVAU, then made executable.
+    uint32_t* again = mmap(middle, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    ok = ok && again == middle;
+    if (ok) {
+      again[0] = 0x52800120;  // mov w0, #9
+      again[1] = 0xD65F03C0;  // ret
+      ok = mprotect(again, page, PROT_READ | PROT_EXEC) == 0;
+    }
+    check(raw ? "partly unmapped code (svc): new code at the address runs"
+              : "partly unmapped code (munmap): new code at the address runs",
+          ok && call_code(middle) == 9);
+    munmap(code, 3 * page);
+  }
+}
+
 // IC IALLU is an EL1 instruction, UNDEFINED at EL0: the process gets SIGILL
 // (GESHER_ARM64_ABI_CRASH=ic-iallu: a run that must end with that report).
+// A call of code the guest unmapped is SIGSEGV, as a jump to any address with
+// nothing mapped: its translation does not outlive the mapping
+// (GESHER_ARM64_ABI_CRASH=unmapped-code).
 static void crash_mode(void) {
   const char* mode = getenv("GESHER_ARM64_ABI_CRASH");
   if (mode != NULL && strcmp(mode, "ic-iallu") == 0) {
     __asm__ volatile("ic iallu" ::: "memory");
     printf("ic iallu: no SIGILL\n");
+    exit(1);
+  }
+  if (mode != NULL && (strcmp(mode, "unmapped-code") == 0 || strcmp(mode, "unmapped-svc") == 0 ||
+                       strcmp(mode, "exec-removed") == 0)) {
+    long page = sysconf(_SC_PAGESIZE);
+    uint32_t* code =
+        mmap(NULL, page, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (code == MAP_FAILED) {
+      printf("unmapped code: mmap failed\n");
+      exit(2);
+    }
+    code[0] = 0x52800020;  // mov w0, #1
+    code[1] = 0xD65F03C0;  // ret
+    __builtin___clear_cache((char*)code, (char*)(code + 2));
+    int before = call_code(code);
+    // The libc function, the raw syscall, or the pages kept without PROT_EXEC.
+    int gone = strcmp(mode, "unmapped-code") == 0   ? munmap(code, page)
+               : strcmp(mode, "unmapped-svc") == 0 ? (int)raw_munmap(code, page)
+                                                   : mprotect(code, page, PROT_READ);
+    if (before != 1 || gone != 0) {
+      printf("unmapped code: setup failed (%d)\n", before);
+      exit(2);
+    }
+    printf("unmapped code: calling %p\n", (void*)code);
+    fflush(stdout);
+    int after = call_code(code);
+    printf("unmapped code: no SIGSEGV (ran %d)\n", after);
     exit(1);
   }
 }
@@ -581,14 +931,19 @@ int gesher_selftest(const char* dir) {
   check("arm64 setjmp callee registers, SP and FP environment", Arm64SetjmpRegisters() == 0);
   test_stat_epoll(dir != NULL ? dir : ".");
   test_syscall_auxv();
+  test_raw_file_syscalls();
   test_atomics();
+  test_raw_descriptor_syscalls(raw_svc2);
   test_va_list();
+  test_call_abi();
   test_host_pointer();
   test_written_code();
   test_rewritten_code();
   test_moved_code();
   test_rewritten_code_other_thread();
   test_rewritten_code_translated_by_other_thread();
+  test_code_patched_under_callers();
+  test_partly_unmapped_code();
   failures += Arm64FpcrContracts();
   failures += Arm64FpsrContracts();
   printf(failures == 0 ? "arm64_abi_test: all passed\n" : "arm64_abi_test: %d failed\n", failures);

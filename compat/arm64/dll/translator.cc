@@ -53,11 +53,15 @@ namespace A64 = Dynarmic::A64;
 // What gesher_guest_entry_shim builds from a System V call (thunks.S).
 struct EntryFrame {
   uint64_t gpr[8];
-  uint64_t xmm[8];
+  uint64_t xmm[8][2];     // xmm0..xmm7, 16 bytes each (low word first)
   const uint64_t* stack;  // the caller's stack arguments 9.. (System V)
   uint64_t out_rdx;
-  uint64_t out_xmm0;
+  uint64_t out_xmm0[2];
+  uint64_t out_xmm1[2];
 };
+static_assert(offsetof(EntryFrame, xmm) == 64 && offsetof(EntryFrame, stack) == 192 &&
+              offsetof(EntryFrame, out_rdx) == 200 && offsetof(EntryFrame, out_xmm0) == 208 &&
+              offsetof(EntryFrame, out_xmm1) == 224 && sizeof(EntryFrame) == 240);
 
 // thunks.S (Microsoft x64 entry):
 extern "C" uint64_t gesher_call_host_sysv(HostCall* call);
@@ -99,6 +103,11 @@ std::shared_mutex g_regions_mutex;
 std::vector<CodeRegion> g_regions;
 // Each classifier and Jit independently observes pending-load retirement.
 std::atomic<uint64_t> g_code_generation{1};
+// Advances, under g_regions_mutex, whenever a region is removed or shortened:
+// InGuestCode's per-thread copy of the last region it matched is then stale.
+// (Not g_code_generation: that one costs every Jit its whole cache, and a
+// guest unmapping a JIT buffer drops only that buffer's translations.)
+std::atomic<uint64_t> g_regions_epoch{1};
 
 // --- guest instruction cache maintenance -----------------------------------
 // A guest that writes instructions (an inline hook a packer places on a
@@ -365,10 +374,55 @@ bool PageRange(const void* start, size_t size, uintptr_t* first, uintptr_t* end)
   return true;
 }
 
+// The regions stay disjoint and coalesced: a new one absorbs those it
+// overlaps or touches, so a guest that flips pages between R-X and RW (each
+// flip removes and adds them) does not leave a longer list behind every time.
 void AddRegion(uintptr_t start, size_t size) {
   if (size == 0 || start > UINTPTR_MAX - size) return;
+  CodeRegion added{start, start + size};
   std::unique_lock<std::shared_mutex> lock(g_regions_mutex);
-  g_regions.push_back({start, start + size});
+  std::erase_if(g_regions, [&](const CodeRegion& region) {
+    if (region.end < added.start || added.end < region.start) return false;
+    added.start = std::min(added.start, region.start);
+    added.end = std::max(added.end, region.end);
+    return true;
+  });
+  // One pass can miss a region that only the grown one reaches; with disjoint,
+  // coalesced regions that is one on each side, both already absorbed above
+  // (they touched the original bounds or a region that did).
+  g_regions.push_back(added);
+}
+
+// Takes [first, end) out of the guest code regions, keeping the parts of a
+// region outside it. False if no region reached into it.
+bool RemoveRegions(uintptr_t first, uintptr_t end) {
+  if (end <= first) return false;
+  auto overlaps = [=](const CodeRegion& region) {
+    return region.start < end && first < region.end;
+  };
+  {
+    // Most guest mappings were never code: no exclusive lock for those.
+    std::shared_lock<std::shared_mutex> lock(g_regions_mutex);
+    if (std::none_of(g_regions.begin(), g_regions.end(), overlaps)) return false;
+  }
+  std::unique_lock<std::shared_mutex> lock(g_regions_mutex);
+  std::vector<CodeRegion> survivors;
+  survivors.reserve(g_regions.size() + 1);
+  bool removed = false;
+  for (const CodeRegion& region : g_regions) {
+    if (!overlaps(region)) {
+      survivors.push_back(region);
+      continue;
+    }
+    removed = true;
+    if (region.start < first) survivors.push_back({region.start, first});
+    if (region.end > end) survivors.push_back({end, region.end});
+  }
+  if (removed) {
+    g_regions.swap(survivors);
+    g_regions_epoch.fetch_add(1, std::memory_order_release);
+  }
+  return removed;
 }
 
 // --- guest code pages for trampolines and guest-side helpers ------------------
@@ -414,6 +468,9 @@ constexpr uint32_t kBrk = 0xD4200000;
 struct Trampoline {
   void* host_fn;
   int va_list_index;
+  // A variadic function called through its va_list form (host_fn): the count
+  // of its named arguments, with kVariadicFpBank if its variable arguments
+  // may be floating-point (in V0..V7); -1 for any other function.
   int pointer_variadic_fixed = -1;
   uint32_t* guest_code = nullptr;
 };
@@ -477,6 +534,10 @@ Trampoline ReadTrampoline(size_t index) {
 }
 
 // --- va_list host functions --------------------------------------------------
+// Trampoline::pointer_variadic_fixed: the named argument count, and whether
+// the variable arguments may be floating-point.
+constexpr int kVariadicFpBank = 0x100;
+constexpr int kVariadicFixedMask = 0xFF;
 std::mutex g_va_mutex;
 std::unordered_map<const void*, int> g_va_functions;
 std::unordered_map<const void*, Trampoline> g_pointer_variadic_functions;
@@ -866,6 +927,21 @@ void PointerVaList(const uint64_t (&gp)[8], void* stack, int fixed, VaListStorag
   s->tag.overflow_arg_area = stack;
 }
 
+// The list va_start makes in a variadic guest function with `fixed` named
+// integer arguments and no named floating-point ones, built for the callee
+// instead: the variable arguments are X<fixed>..X7, then V0..V7 (16 bytes
+// each: a double is the low half, a binary128 long double the whole), then
+// the guest stack in argument order, each bank overflowing on its own.
+void VariadicVaList(const uint64_t (&gp)[8], const uint64_t (&fp)[8][2], void* stack, int fixed,
+                    VaListStorage* s) {
+  s->registers = {reinterpret_cast<const uint8_t*>(gp + 8),
+                  reinterpret_cast<const uint8_t*>(fp + 8)};
+  s->tag.gp_offset = gesher::abi::kArm64VaTag | static_cast<uint32_t>(fixed * 8);
+  s->tag.fp_offset = gesher::abi::kArm64VaTag;
+  s->tag.reg_save_area = &s->registers;
+  s->tag.overflow_arg_area = stack;
+}
+
 // Pages already found to hold host code: a guest that calls a host pointer
 // (a JNIEnv table entry, dlsym's result) does so again and again.
 std::shared_mutex g_host_pages_mutex;
@@ -965,14 +1041,24 @@ class Env final : public A64::UserCallbacks {
     tls_block_ = static_cast<uint8_t*>(
         VirtualAlloc(nullptr, kTlsBlockSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
     tls_pointer_ = reinterpret_cast<uint64_t>(tls_block_);
-    // A private guest stack for this thread, with a no-access guard page at
-    // its low end (a guest stack overflow faults there and is reported).
+    // A private guest stack for this thread, reserved up front and committed
+    // lazily as the stack grows, with an uncommitted guard region at its low
+    // end (a guest stack overflow faults there and is reported).
     stack_base_ = static_cast<uint8_t*>(
-        VirtualAlloc(nullptr, kStackSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-    DWORD old;
-    VirtualProtect(stack_base_, kGuardSize, PAGE_NOACCESS, &old);
-    stack_top_ = reinterpret_cast<uint64_t>(stack_base_ + kStackSize) & ~uint64_t{15};
-    stack_cur_ = stack_top_;
+        VirtualAlloc(nullptr, kStackSize, MEM_RESERVE, PAGE_NOACCESS));
+    if (stack_base_ != nullptr) {
+      const uintptr_t top = reinterpret_cast<uintptr_t>(stack_base_ + kStackSize);
+      stack_top_ = top & ~uint64_t{15};
+      stack_cur_ = stack_top_;
+      const uintptr_t initial_low = top - kInitialStackCommit;
+      if (VirtualAlloc(reinterpret_cast<void*>(initial_low), kInitialStackCommit, MEM_COMMIT,
+                       PAGE_READWRITE) != nullptr) {
+        stack_committed_low_.store(initial_low, std::memory_order_release);
+      } else {
+        stack_committed_low_.store(top, std::memory_order_release);
+      }
+      PublishGuestStack(reinterpret_cast<uintptr_t>(stack_base_));
+    }
   }
 
   ~Env() override {
@@ -982,6 +1068,7 @@ class Env final : public A64::UserCallbacks {
     jits_.clear();
     for (size_t id : ids_) ReleaseProcessorId(id);
     VirtualFree(tls_block_, 0, MEM_RELEASE);
+    if (stack_base_ != nullptr) UnpublishGuestStack(reinterpret_cast<uintptr_t>(stack_base_));
     VirtualFree(stack_base_, 0, MEM_RELEASE);
   }
 
@@ -1078,21 +1165,149 @@ class Env final : public A64::UserCallbacks {
   // middle of guest code (a Jit still marked running).
   bool Reusable() const { return depth_ == 0; }
 
+  // The guest stacks of every Env (their reservation bases), for a fault on
+  // another thread's stack (CommitOtherStackOnFault). Lock-free: the
+  // vectored exception handler reads it. A process with more Envs than slots
+  // leaves the rest out (their stacks are then grown by their own thread only).
+  static constexpr size_t kGuestStackSlots = 1024;
+  static inline std::atomic<uintptr_t> guest_stacks_[kGuestStackSlots];
+
+  static void PublishGuestStack(uintptr_t base) {
+    for (std::atomic<uintptr_t>& slot : guest_stacks_) {
+      uintptr_t expected = 0;
+      if (slot.compare_exchange_strong(expected, base, std::memory_order_acq_rel)) return;
+    }
+  }
+
+  static void UnpublishGuestStack(uintptr_t base) {
+    for (std::atomic<uintptr_t>& slot : guest_stacks_) {
+      uintptr_t expected = base;
+      if (slot.compare_exchange_strong(expected, 0, std::memory_order_acq_rel)) return;
+    }
+  }
+
+  // Commits the reserved pages of [low, high) read-write, run by run; pages
+  // already committed keep their protection. `*fault_committed` is set when
+  // `addr`'s page was among those committed.
+  static bool CommitReservedStack(uintptr_t low, uintptr_t high, uintptr_t addr,
+                                  bool* fault_committed) {
+    for (uintptr_t p = low; p < high;) {
+      MEMORY_BASIC_INFORMATION mbi;
+      if (VirtualQuery(reinterpret_cast<void*>(p), &mbi, sizeof(mbi)) == 0) return false;
+      const uintptr_t end =
+          std::min(high, reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize);
+      if (mbi.State == MEM_RESERVE) {
+        if (VirtualAlloc(reinterpret_cast<void*>(p), end - p, MEM_COMMIT, PAGE_READWRITE) == nullptr) {
+          return false;
+        }
+        if (fault_committed != nullptr && addr >= p && addr < end) *fault_committed = true;
+      }
+      p = end;
+    }
+    return true;
+  }
+
+  // Nested Jits (re-entrant guest->host->guest callbacks) are dropped when
+  // the Env is pooled: a parked Env keeps only its primary Jit's code cache.
+  void DropNestedJits() {
+    while (jits_.size() > 1) {
+      UnregisterJit(code_.back().get());
+      code_.pop_back();
+      jits_.pop_back();
+      code_generations_.pop_back();
+      code_epochs_.pop_back();
+      ReleaseProcessorId(ids_.back());
+      ids_.pop_back();
+    }
+  }
+
+  // Commits the guest stack down to `addr` (rounded down to 64 KiB, not into
+  // the guard region): the stack is reserved and committed as it grows. Only
+  // pages still reserved are committed; a page the guest's mprotect already
+  // committed (PROT_NONE, through the mman shim) keeps its protection.
+  // `*fault_committed`: whether `addr`'s own page was reserved and is now
+  // committed (so a fault there may be retried). Safe from normal execution
+  // and from the vectored exception handler.
+  bool EnsureStackCommitted(uintptr_t addr, bool* fault_committed = nullptr) {
+    if (fault_committed != nullptr) *fault_committed = false;
+    if (stack_base_ == nullptr) return false;
+    const uintptr_t usable_low = reinterpret_cast<uintptr_t>(stack_base_) + kGuardSize;
+    const uintptr_t top = reinterpret_cast<uintptr_t>(stack_base_) + kStackSize;
+    if (addr < usable_low || addr >= top) return false;
+    const uintptr_t aligned = addr & ~(kStackGrowGranularity - 1);
+    const uintptr_t target = aligned < usable_low ? usable_low : aligned;
+    uintptr_t cur = stack_committed_low_.load(std::memory_order_acquire);
+    if (target >= cur) return true;
+    if (!CommitReservedStack(target, cur, addr, fault_committed)) return false;
+    while (target < cur &&
+           !stack_committed_low_.compare_exchange_weak(cur, target, std::memory_order_release,
+                                                       std::memory_order_acquire)) {
+    }
+    return true;
+  }
+
+  // The vectored exception handler: true only if `addr`'s page was reserved
+  // guest stack and is now committed. A fault on a committed page (one the
+  // guest protected, the guard) is not retried.
+  bool CommitStackOnFault(uintptr_t addr) {
+    bool fault_committed = false;
+    return EnsureStackCommitted(addr, &fault_committed) && fault_committed;
+  }
+
+  // The vectored exception handler, for an address on another thread's guest
+  // stack (a buffer one thread made with `sub sp` and handed to another
+  // before touching it): commits that stack's reserved run from `addr` up.
+  static bool CommitOtherStackOnFault(uintptr_t addr) {
+    for (const std::atomic<uintptr_t>& slot : guest_stacks_) {
+      const uintptr_t base = slot.load(std::memory_order_acquire);
+      if (base == 0 || addr < base + kGuardSize || addr >= base + kStackSize) continue;
+      MEMORY_BASIC_INFORMATION mbi;
+      if (VirtualQuery(reinterpret_cast<void*>(addr), &mbi, sizeof(mbi)) == 0 ||
+          mbi.State != MEM_RESERVE || reinterpret_cast<uintptr_t>(mbi.AllocationBase) != base) {
+        return false;
+      }
+      const uintptr_t low = std::max(addr & ~(kStackGrowGranularity - 1), base + kGuardSize);
+      const uintptr_t high = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+      return VirtualAlloc(reinterpret_cast<void*>(low), high - low, MEM_COMMIT, PAGE_READWRITE) !=
+             nullptr;
+    }
+    return false;
+  }
+
   // Going into the pool: the stack's contents are dead, so its pages are
-  // decommitted (out of the working set and the commit charge; the no-access
-  // guard pages at its low end stay as they are). Detach() has also removed
+  // decommitted (out of the working set and the commit charge; the guard
+  // region at its low end stays reserved). Detach() has also removed
   // this thread's TLS block from publication, and Attach() reconstructs its
   // TCB/module images, so those dead pages can be decommitted too. Addresses
   // and translated code remain intact. Unpark() recommits both allocations
   // before Attach(); false if the system cannot (the Env is then freed).
   void Park() {
-    VirtualFree(stack_base_ + kGuardSize, kStackSize - kGuardSize, MEM_DECOMMIT);
-    VirtualFree(tls_block_, kTlsBlockSize, MEM_DECOMMIT);
+    DropNestedJits();
+    if (stack_base_ != nullptr) {
+      // All of it, not only down to stack_committed_low_: a page the guest's
+      // mprotect committed below it (or another thread's fault) goes too, so
+      // the next thread finds the stack as a fresh one.
+      stack_committed_low_.store(reinterpret_cast<uintptr_t>(stack_base_) + kStackSize,
+                                 std::memory_order_release);
+      VirtualFree(stack_base_ + kGuardSize, kStackSize - kGuardSize, MEM_DECOMMIT);
+    }
+    if (tls_block_ != nullptr) VirtualFree(tls_block_, kTlsBlockSize, MEM_DECOMMIT);
   }
   bool Unpark() {
-    return VirtualAlloc(stack_base_ + kGuardSize, kStackSize - kGuardSize, MEM_COMMIT,
-                        PAGE_READWRITE) != nullptr &&
-           VirtualAlloc(tls_block_, kTlsBlockSize, MEM_COMMIT, PAGE_READWRITE) != nullptr;
+    if (stack_base_ == nullptr || tls_block_ == nullptr) return false;
+    const uintptr_t top = reinterpret_cast<uintptr_t>(stack_base_ + kStackSize);
+    const uintptr_t initial_low = top - kInitialStackCommit;
+    if (VirtualAlloc(reinterpret_cast<void*>(initial_low), kInitialStackCommit, MEM_COMMIT,
+                     PAGE_READWRITE) == nullptr) {
+      return false;
+    }
+    stack_committed_low_.store(initial_low, std::memory_order_release);
+    if (VirtualAlloc(tls_block_, kTlsBlockSize, MEM_COMMIT, PAGE_READWRITE) == nullptr) {
+      VirtualFree(reinterpret_cast<void*>(initial_low), kInitialStackCommit, MEM_DECOMMIT);
+      stack_committed_low_.store(top, std::memory_order_release);
+      return false;
+    }
+    return true;
   }
 
   // One Jit per nesting depth: dynarmic's Run() is not reentrant, so a
@@ -1170,6 +1385,11 @@ class Env final : public A64::UserCallbacks {
     if (!InGuestCode(a)) return std::nullopt;
     // Before the read: an invalidation of this page from now on reaches the Jit.
     code_[depth_ - 1]->MarkTranslated(static_cast<uintptr_t>(a) & ~uintptr_t{0xFFF});
+    // Again, now that the page is recorded: a mapping call that took the page
+    // out of the regions before this point may have broadcast its range
+    // before the record existed, and would leave this translation behind.
+    // One that removes it after this point finds the record.
+    if (!InGuestCode(a)) return std::nullopt;
     uint32_t v;
     std::memcpy(&v, reinterpret_cast<void*>(a), 4);
     return v;
@@ -1393,7 +1613,7 @@ class Env final : public A64::UserCallbacks {
   // `nstack` words of stack arguments, on the Jit for the current nesting
   // depth, below whatever guest frames are live. Returns X0; X1 and V0 are
   // kept for the caller.
-  uint64_t Enter(const void* fn, const uint64_t gpr[8], const uint64_t xmm[8],
+  uint64_t Enter(const void* fn, const uint64_t gpr[8], const uint64_t xmm[8][2],
                  const uint64_t* stack_args, size_t nstack) {
     HostFenvScope host_fenv;
     A64::Jit* parent = CurrentJit();
@@ -1404,14 +1624,17 @@ class Env final : public A64::UserCallbacks {
     jit->SetFpsr(fpsr);
     uint64_t saved_stack_cur = stack_cur_;
     uint64_t sp = (stack_cur_ - 256 - nstack * 8) & ~uint64_t{15};
-    if (sp < reinterpret_cast<uint64_t>(stack_base_) + 0x20000) {
+    if (stack_base_ == nullptr || sp < reinterpret_cast<uint64_t>(stack_base_) + 0x20000 ||
+        (OnGuestStack(sp) && !EnsureStackCommitted(sp))) {
       GuestCrash(kSigSegv, 2, "SEGV_ACCERR", sp, "guest stack exhausted (nested callbacks)");
     }
     if (nstack != 0) std::memcpy(reinterpret_cast<void*>(sp), stack_args, nstack * 8);
     ++depth_;
     for (int i = 0; i < 8; ++i) {
       jit->SetRegister(i, gpr[i]);
-      jit->SetVector(i, A64::Vector{xmm[i], 0});
+      // All 128 bits: a binary128 long double or a vector argument is the
+      // whole register in both ABIs; a float or double is its low part.
+      jit->SetVector(i, A64::Vector{xmm[i][0], xmm[i][1]});
     }
     jit->SetRegister(29, 0);
     jit->SetRegister(30, g_return_stub);
@@ -1420,7 +1643,8 @@ class Env final : public A64::UserCallbacks {
     RunGuest(jit);
     uint64_t result = jit->GetRegister(0);
     last_x1_ = jit->GetRegister(1);
-    last_fp_result_ = jit->GetVector(0)[0];
+    last_v0_ = jit->GetVector(0);
+    last_v1_ = jit->GetVector(1);
     fpcr_ = jit->GetFpcr();
     fpsr_ = jit->GetFpsr();
     --depth_;
@@ -1437,17 +1661,19 @@ class Env final : public A64::UserCallbacks {
   uint64_t EnterProgram(const void* entry, const uint64_t* block, size_t words) {
     HostFenvScope host_fenv;
     uint64_t sp = (stack_top_ - 64 - words * 8) & ~uint64_t{15};
+    if (!EnsureStackCommitted(sp)) {
+      GuestCrash(kSigSegv, 2, "SEGV_ACCERR", sp, "guest stack exhausted (program entry)");
+    }
     std::memcpy(reinterpret_cast<void*>(sp), block, words * 8);
     stack_cur_ = sp;
-    uint64_t gpr[8] = {0}, xmm[8] = {0};
     // Enter() places SP below stack_cur_; _start wants SP == the block.
     A64::Jit* jit = JitAt(depth_);
     jit->SetFpcr(fpcr_);
     jit->SetFpsr(fpsr_);
     ++depth_;
     for (int i = 0; i < 8; ++i) {
-      jit->SetRegister(i, gpr[i]);
-      jit->SetVector(i, A64::Vector{xmm[i], 0});
+      jit->SetRegister(i, 0);
+      jit->SetVector(i, A64::Vector{0, 0});
     }
     jit->SetRegister(29, 0);
     jit->SetRegister(30, g_return_stub);
@@ -1460,13 +1686,21 @@ class Env final : public A64::UserCallbacks {
     return jit->GetRegister(0);
   }
 
-  uint64_t last_fp_result() const { return last_fp_result_; }
+  // V0 and V1 as the last guest function entered on this thread left them:
+  // its floating-point or vector result (V1 for the second of two doubles).
+  const A64::Vector& last_v0() const { return last_v0_; }
+  const A64::Vector& last_v1() const { return last_v1_; }
   uint64_t last_x1() const { return last_x1_; }
   bool OnGuestStack(uint64_t a) const {
-    return a >= reinterpret_cast<uint64_t>(stack_base_) && a < stack_top_;
+    return stack_base_ != nullptr && a >= reinterpret_cast<uint64_t>(stack_base_) && a < stack_top_;
+  }
+  bool OnCommittedGuestStack(uint64_t a) const {
+    if (stack_base_ == nullptr || stack_top_ < 16) return false;
+    const uintptr_t low = stack_committed_low_.load(std::memory_order_acquire);
+    return a >= low && a <= stack_top_ - 16;
   }
   bool InStackGuard(uint64_t a) const {
-    return a >= reinterpret_cast<uint64_t>(stack_base_) &&
+    return stack_base_ != nullptr && a >= reinterpret_cast<uint64_t>(stack_base_) &&
            a < reinterpret_cast<uint64_t>(stack_base_) + kGuardSize;
   }
   void* host_fn() const { return host_fn_; }
@@ -1550,6 +1784,7 @@ class Env final : public A64::UserCallbacks {
         counters_.syscalls.Bump();
         last_syscall_.store(jit->GetRegister(8), std::memory_order_relaxed);
         const uint64_t nr = jit->GetRegister(8);
+        EnsureStackCommitted(jit->GetSP());
         int64_t result = GuestRawSyscall(nr, args);
         jit->SetRegister(0, static_cast<uint64_t>(result));
         // A fork-like clone's child starts on the stack it was given, if any.
@@ -1590,6 +1825,8 @@ class Env final : public A64::UserCallbacks {
   static constexpr Dynarmic::HaltReason kSignalHalt = Dynarmic::HaltReason::UserDefined3;
   static constexpr size_t kStackSize = 8 << 20;
   static constexpr size_t kGuardSize = 0x10000;
+  static constexpr size_t kInitialStackCommit = 0x20000;
+  static constexpr size_t kStackGrowGranularity = 0x10000;
 
   void CallHost(A64::Jit* jit, void* fn, int va_index, int pointer_variadic_fixed) {
     HostFenvScope host_fenv;
@@ -1598,18 +1835,30 @@ class Env final : public A64::UserCallbacks {
     // further arguments are on the guest stack at SP. Preserve the generic
     // stack window for other signatures. Registered pointer-only variadic
     // calls instead pass the original banks and stack to their va_list form.
-    uint64_t gpr[6], xmm[8];
+    uint64_t gpr[6], xmm[8][2];
     for (int i = 0; i < 6; ++i) gpr[i] = jit->GetRegister(i);
-    for (int i = 0; i < 8; ++i) xmm[i] = jit->GetVector(i)[0];
+    for (int i = 0; i < 8; ++i) {
+      const A64::Vector v = jit->GetVector(i);
+      xmm[i][0] = v[0];
+      xmm[i][1] = v[1];
+    }
     uint64_t stack[2 + 14];
     uint64_t nstack = 0;
     uint64_t gsp = jit->GetSP();
+    // Commit down to SP before calling host/kernel code (e.g. ReadFile/WSARecv
+    // writing into an untouched guest stack buffer).
+    EnsureStackCommitted(gsp);
     VaListStorage va;
     uint64_t pointer_gp[8];
     if (pointer_variadic_fixed >= 0) {
+      const int fixed = pointer_variadic_fixed & kVariadicFixedMask;
       for (int i = 0; i < 8; ++i) pointer_gp[i] = jit->GetRegister(i);
-      PointerVaList(pointer_gp, reinterpret_cast<void*>(gsp), pointer_variadic_fixed, &va);
-      gpr[pointer_variadic_fixed] = reinterpret_cast<uint64_t>(&va.tag);
+      if ((pointer_variadic_fixed & kVariadicFpBank) != 0) {
+        VariadicVaList(pointer_gp, xmm, reinterpret_cast<void*>(gsp), fixed, &va);
+      } else {
+        PointerVaList(pointer_gp, reinterpret_cast<void*>(gsp), fixed, &va);
+      }
+      gpr[fixed] = reinterpret_cast<uint64_t>(&va.tag);
     } else {
       stack[0] = jit->GetRegister(6);
       stack[1] = jit->GetRegister(7);
@@ -1642,7 +1891,7 @@ class Env final : public A64::UserCallbacks {
         slot = reinterpret_cast<uint64_t>(&va.tag);
       }
     }
-    HostCall call{fn, gpr, xmm, stack, nstack, 0, 0, 0};
+    HostCall call{fn, gpr, &xmm[0][0], stack, nstack, 0, 0, 0, {0, 0}};
     // A host->guest call made by this host function runs below the guest's
     // live frames.
     uint64_t saved_stack_cur = stack_cur_;
@@ -1665,6 +1914,10 @@ class Env final : public A64::UserCallbacks {
     jit->SetRegister(0, rax);
     jit->SetRegister(1, call.out_rdx);
     jit->SetVector(0, A64::Vector{call.out_xmm0, call.out_xmm0_hi});
+    // System V returns two doubles (a complex double, a struct of two) in
+    // xmm0 and xmm1, AAPCS64 in d0 and d1. V1 is a scratch register for any
+    // other callee, as xmm1 is, so it takes xmm1 whatever the function is.
+    jit->SetVector(1, A64::Vector{call.out_xmm1[0], call.out_xmm1[1]});
   }
 
   std::vector<std::unique_ptr<A64::Jit>> jits_;
@@ -1683,7 +1936,9 @@ class Env final : public A64::UserCallbacks {
   uint8_t* stack_base_ = nullptr;
   uint64_t stack_top_ = 0;
   uint64_t stack_cur_ = 0;
-  uint64_t last_fp_result_ = 0;
+  std::atomic<uintptr_t> stack_committed_low_{0};
+  A64::Vector last_v0_{0, 0};
+  A64::Vector last_v1_{0, 0};
   uint64_t last_x1_ = 0;
   void* host_fn_ = nullptr;    // the host function of the innermost guest -> host call
   uint64_t host_caller_ = 0;   // its guest return address (X30)
@@ -1861,7 +2116,7 @@ Env* ThreadEnv() {
   return t_env.get();
 }
 
-uint64_t EnterGuest(const void* fn, const uint64_t gpr[8], const uint64_t xmm[8],
+uint64_t EnterGuest(const void* fn, const uint64_t gpr[8], const uint64_t xmm[8][2],
                     const uint64_t* stack_args, size_t nstack) {
   return ThreadEnv()->Enter(fn, gpr, xmm, stack_args, nstack);
 }
@@ -2472,6 +2727,13 @@ LONG CALLBACK VectoredHandler(EXCEPTION_POINTERS* info) {
         return EXCEPTION_CONTINUE_EXECUTION;
       }
     }
+    // A guest stack grows as it is touched: its own thread's, or (a buffer
+    // handed over before it was touched) another thread's.
+    if (kind != 8 && ((t_env_raw != nullptr && t_env_raw->CommitStackOnFault(addr)) ||
+                      ((t_env_raw == nullptr || !t_env_raw->OnGuestStack(addr)) &&
+                       Env::CommitOtherStackOnFault(addr)))) {
+      return EXCEPTION_CONTINUE_EXECUTION;
+    }
     if (!(kind == 8 && addr == c->Rip)) host_ran_guest_code();
     if (!t_guest_running && addr < 0x10000) NoteHostCallFault(r, c);
     if (t_guest_running) {
@@ -2493,7 +2755,13 @@ LONG CALLBACK VectoredHandler(EXCEPTION_POINTERS* info) {
             break;
         }
       }
-      if (t_env_raw != nullptr && t_env_raw->InStackGuard(addr)) detail = "guest stack overflow";
+      if (t_env_raw != nullptr && t_env_raw->InStackGuard(addr)) {
+        mapped = true;
+        detail = "guest stack overflow";
+      } else if (!mapped && t_env_raw != nullptr && t_env_raw->OnGuestStack(addr)) {
+        // Reserved stack the system could not commit (its commit limit).
+        detail = "guest stack could not be committed";
+      }
       GuestCrash(kSigSegv, mapped ? 2 : 1, mapped ? "SEGV_ACCERR" : "SEGV_MAPERR", addr, detail);
     }
     return EXCEPTION_CONTINUE_SEARCH;
@@ -2520,6 +2788,11 @@ LONG CALLBACK VectoredHandler(EXCEPTION_POINTERS* info) {
 void ApiAddCode(const void* start, size_t size, const char* /*name*/) {
   ForgetGuestProtection(start, size);  // the loader's mapping, not the guest's
   AddRegion(reinterpret_cast<uintptr_t>(start), size);
+  // The loader mapped this code now. Its address may be one that held other
+  // guest code (a library loaded into address space the guest reserved, or
+  // where an earlier mapping was): no Jit keeps a translation of that.
+  uintptr_t first, end;
+  if (PageRange(start, size, &first, &end)) InvalidateEveryJit(first, end);
 }
 
 void ApiRemoveCode(const void* mapping_base, size_t mapping_size) {
@@ -2527,21 +2800,9 @@ void ApiRemoveCode(const void* mapping_base, size_t mapping_size) {
   if (mapping_size == 0 || first > UINTPTR_MAX - mapping_size) return;
   const uintptr_t end = first + mapping_size;
   ForgetGuestProtection(mapping_base, mapping_size);
-  {
-    std::unique_lock<std::shared_mutex> lock(g_regions_mutex);
-    // A guest mprotect registration may span more than the aborted mapping.
-    // Keep outside prefixes/suffixes without retaining a stale overlap.
-    std::vector<CodeRegion> survivors;
-    survivors.reserve(g_regions.size() + 1);
-    for (const CodeRegion& region : g_regions) {
-      if (region.end <= first || region.start >= end) survivors.push_back(region);
-      else {
-        if (region.start < first) survivors.push_back({region.start, first});
-        if (region.end > end) survivors.push_back({end, region.end});
-      }
-    }
-    g_regions.swap(survivors);
-  }
+  // A guest mprotect registration may span more than the aborted mapping.
+  // Keep outside prefixes/suffixes without retaining a stale overlap.
+  RemoveRegions(first, end);
   {
     std::lock_guard<std::mutex> lock(g_entry_mutex);
     for (auto entry = g_entries.begin(); entry != g_entries.end();) {
@@ -2585,7 +2846,7 @@ void ApiUnbindHostFunction(void* fn) {
 }
 
 uint64_t ApiCall(const void* fn, const uint64_t* args, size_t nargs) {
-  uint64_t gpr[8] = {0}, xmm[8] = {0};
+  uint64_t gpr[8] = {0}, xmm[8][2] = {};
   for (size_t i = 0; i < nargs && i < 8; ++i) gpr[i] = args[i];
   return EnterGuest(fn, gpr, xmm, nullptr, 0);
 }
@@ -2776,11 +3037,11 @@ void GESHER_SYSV ForkChild() {
 bool InGuestCode(uintptr_t addr) {
   static thread_local CodeRegion last{0, 0};
   static thread_local uint64_t seen = 0;
-  const uint64_t generation = g_code_generation.load(std::memory_order_acquire);
-  if (seen == generation && addr >= last.start && addr < last.end) return true;
+  const uint64_t epoch = g_regions_epoch.load(std::memory_order_acquire);
+  if (seen == epoch && addr >= last.start && addr < last.end) return true;
   std::shared_lock<std::shared_mutex> lock(g_regions_mutex);
   last = {0, 0};
-  seen = g_code_generation.load(std::memory_order_relaxed);
+  seen = g_regions_epoch.load(std::memory_order_relaxed);
   for (const CodeRegion& r : g_regions) {
     if (addr >= r.start && addr < r.end) {
       last = r;
@@ -2813,7 +3074,11 @@ void AddVaListFunction(const void* fn, int index) {
 
 void AddPointerVariadicFunction(const void* fn, void* va_fn, int fixed_arguments) {
   // The va_list must fit after the fixed arguments in the host GP registers.
-  if (fn == nullptr || va_fn == nullptr || fixed_arguments < 0 || fixed_arguments >= 6) return;
+  const int fixed = fixed_arguments & kVariadicFixedMask;
+  if (fn == nullptr || va_fn == nullptr || fixed_arguments < 0 || fixed >= 6 ||
+      (fixed_arguments & ~(kVariadicFixedMask | kVariadicFpBank)) != 0) {
+    return;
+  }
   Trampoline signature{va_fn, -1, fixed_arguments};
   {
     std::lock_guard<std::mutex> lock(g_va_mutex);
@@ -2825,6 +3090,11 @@ void AddPointerVariadicFunction(const void* fn, void* va_fn, int fixed_arguments
     signature.guest_code = g_tramps[it->second].ReadLocked().guest_code;
     g_tramps[it->second].Publish(signature);
   }
+}
+
+void AddVariadicFunction(const void* fn, void* va_fn, int fixed_arguments) {
+  if (fixed_arguments < 0 || fixed_arguments > kVariadicFixedMask) return;
+  AddPointerVariadicFunction(fn, va_fn, fixed_arguments | kVariadicFpBank);
 }
 
 void* BindHost(void* fn, int va_list_index) {
@@ -2894,10 +3164,60 @@ void ForgetGuestProtection(const void* start, size_t size) {
   EraseCleanExec(first, end);
 }
 
-void GuestMappingMoved(const void* from, size_t from_size, const void* to, size_t to_size) {
+void GuestCodeUnmapped(const void* start, size_t size) {
+  uintptr_t first, end;
+  if (!PageRange(start, size, &first, &end)) return;
+  {
+    std::lock_guard<std::mutex> lock(g_clean_exec_mutex);
+    EraseCleanExec(first, end);
+  }
+  {
+    // Nearly every guest mapping (the allocator's) never held code: those
+    // cost one shared pass over the regions and nothing else.
+    std::shared_lock<std::shared_mutex> lock(g_regions_mutex);
+    if (std::none_of(g_regions.begin(), g_regions.end(), [=](const CodeRegion& region) {
+          return region.start < end && first < region.end;
+        })) {
+      return;
+    }
+  }
+  // The translator's own pages (trampolines, guest-side helpers) are not the
+  // guest's to unmap: they stay guest code, whatever the guest asked for.
+  std::vector<CodeRegion> gone{{first, end}};
+  {
+    std::lock_guard<std::mutex> lock(g_code_mutex);
+    for (const uint8_t* page : g_code_pages) {
+      const uintptr_t own = reinterpret_cast<uintptr_t>(page), own_end = own + kCodePage;
+      std::vector<CodeRegion> rest;
+      for (const CodeRegion& part : gone) {
+        if (part.end <= own || own_end <= part.start) {
+          rest.push_back(part);
+          continue;
+        }
+        if (part.start < own) rest.push_back({part.start, own});
+        if (part.end > own_end) rest.push_back({own_end, part.end});
+      }
+      gone.swap(rest);
+    }
+  }
+  // The regions first: from then on no Jit reads code there (MemoryReadCode),
+  // so what the broadcast drops is not translated again from a dead mapping.
+  for (const CodeRegion& part : gone) {
+    if (RemoveRegions(part.start, part.end)) InvalidateEveryJit(part.start, part.end);
+  }
+}
+
+void GuestMappingMoved(const void* from, size_t from_size, const void* to, size_t to_size,
+                       bool source_unmapped) {
   uintptr_t from_first, from_end, to_first, to_end;
   const bool has_from = PageRange(from, from_size, &from_first, &from_end);
   if (!PageRange(to, to_size, &to_first, &to_end)) return;
+  // A mapping keeps its protection when it moves: executable there,
+  // executable here (one mapping, so its first page speaks for all of it).
+  // An old size of 0 duplicates a shared mapping: nothing of the source
+  // changes, and its first page still says what the copy is.
+  const bool source_code =
+      from != nullptr && InGuestCode(reinterpret_cast<uintptr_t>(from) & ~uintptr_t{0xFFF});
   bool clean_source = false;
   {
     std::lock_guard<std::mutex> lock(g_clean_exec_mutex);
@@ -2918,9 +3238,13 @@ void GuestMappingMoved(const void* from, size_t from_size, const void* to, size_
       return true;
     });
   }
+  // The source is unmapped and the destination holds what the source did:
+  // neither stays guest code because of what was mapped there before.
+  if (has_from && source_unmapped) GuestCodeUnmapped(from, from_size);
+  if (!source_code) GuestCodeUnmapped(to, to_size);
   for (const CodeRegion& r : stale) InvalidateEveryJit(r.start, r.end);
-  // Code moved from R-X pages stays guest code at its new address.
-  if (clean_source) AddGuestCode(to, to_size);
+  // Code moved from executable pages stays guest code at its new address.
+  if (source_code) AddGuestCode(to, to_size);
 }
 
 void AddGuestCode(const void* start, size_t size) {
@@ -2970,7 +3294,7 @@ void PrintGuestState() {
     frames[n++] = jit->GetPC();
     frames[n++] = jit->GetRegister(30);
     uint64_t fp = jit->GetRegister(29);
-    while (n < 16 && fp != 0 && (fp & 7) == 0 && env->OnGuestStack(fp)) {
+    while (n < 16 && fp != 0 && (fp & 7) == 0 && env->OnCommittedGuestStack(fp)) {
       uint64_t next, lr;
       std::memcpy(&next, reinterpret_cast<void*>(fp), 8);
       std::memcpy(&lr, reinterpret_cast<void*>(fp + 8), 8);
@@ -3105,7 +3429,15 @@ extern "C" uint64_t gesher_guest_entry_trampoline(const void* fn, EntryFrame* fr
   uint64_t r =
       EnterGuest(fn, frame->gpr, frame->xmm, frame->stack, EntryStackWords(frame->stack));
   frame->out_rdx = t_env->last_x1();
-  frame->out_xmm0 = t_env->last_fp_result();
+  // V0 whole (a binary128 long double, a vector) and V1: AAPCS64 returns two
+  // doubles in d0 and d1, System V in xmm0 and xmm1 (a scratch register for
+  // the caller of anything else).
+  const A64::Vector& v0 = t_env->last_v0();
+  const A64::Vector& v1 = t_env->last_v1();
+  frame->out_xmm0[0] = v0[0];
+  frame->out_xmm0[1] = v0[1];
+  frame->out_xmm1[0] = v1[0];
+  frame->out_xmm1[1] = v1[1];
   return r;
 }
 

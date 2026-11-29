@@ -13,6 +13,7 @@ target_sources(framework_runtime PRIVATE
   ${CMAKE_SOURCE_DIR}/compat/devices/caption_jni.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/caption_win.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/camera_metadata_jni.cc
+  ${CMAKE_SOURCE_DIR}/compat/devices/camera_ndk.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/camera_mf.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/devices_jni.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/hello_jni.cc
@@ -20,6 +21,7 @@ target_sources(framework_runtime PRIVATE
   ${CMAKE_SOURCE_DIR}/compat/devices/location_win.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/sensors.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/sensors_jni.cc
+  ${CMAKE_SOURCE_DIR}/compat/devices/sensors_ndk.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/webauthn_jni.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/webauthn_win.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/speech_jni.cc
@@ -36,7 +38,8 @@ set_source_files_properties(${CMAKE_SOURCE_DIR}/compat/devices/winbio_win.cc PRO
   COMPILE_OPTIONS -UNOGDI)
 target_link_libraries(framework_runtime PUBLIC user32 gdi32)
 target_include_directories(framework_runtime PRIVATE ${CMAKE_SOURCE_DIR}/compat/devices
-  ${CMAKE_SOURCE_DIR}/compat/bionic/include)  # gesher/rgba_buffers.h
+  ${CMAKE_SOURCE_DIR}/compat/bionic/include  # gesher/rgba_buffers.h
+  ${AOSP_DIR}/frameworks/native/include)  # android/sensor.h
 target_link_libraries(framework_runtime PUBLIC ole32)
 # Location: the GNSS receiver's device interface (CM_Get_Device_Interface_List).
 target_link_libraries(framework_runtime PUBLIC cfgmgr32)
