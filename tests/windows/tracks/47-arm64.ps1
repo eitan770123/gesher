@@ -137,6 +137,13 @@ Check 'arm64: an arm64-v8a libc/pthread .so runs its checks through the shim' {
 } @('libc_test: all passed', 'sleep contracts: complete', 'arm64_elf_test all passed',
     'Bionic realtime range contracts: all passed', 'Bionic tgkill contracts: all passed')
 
+# Blocking record locks (N36) from translated arm64 guest code: the in-process
+# part of tests/native/record_lock_wait_contract.inc (wakeups, OFD and process
+# ownership, arrival order, EINTR and SA_RESTART through the shim).
+Check 'arm64: blocking record locks (F_SETLKW, F_OFD_SETLKW) from an arm64-v8a .so' {
+  A64Run "$a64/arm64_elf_test.exe" @((NoDrive "$a64/record_lock_wait_test_arm64.so"))
+} @('record_lock_wait: all passed', 'arm64_elf_test all passed')
+
 # bionic's libstdc++.so from a translated guest (tests/native/libstdcxx_test.cc):
 # dlopen/dlsym of every export, operator new/delete crossing malloc/free, and
 # the static-local guard protocol with threads racing on one guard.
@@ -296,6 +303,12 @@ Check 'arm64: a library constructor forks; the loader works in both processes' {
     'ctor', (NoDrive "$a64/libarm64forkctor.so")) 120
   Remove-Item Env:LD_LIBRARY_PATH
 } @('loader usable after: ok')
+Check 'arm64: a library constructor waits for a thread that forks (#683); the loader works in both processes' {
+  $env:LD_LIBRARY_PATH = NoDrive $a64
+  A64Run "$a64/gesher-exec.exe" @('--elf', "$a64/arm64-fork-adversarial", 'arm64-fork-adversarial',
+    'ctorthread', (NoDrive "$a64/libarm64forkctor.so")) 120
+  Remove-Item Env:LD_LIBRARY_PATH
+} @('ctorthread: forks from a thread a constructor waits for: 5 of 5 children ok', 'loader usable after: ok')
 Check 'arm64: a fork while another thread is in a dl_iterate_phdr callback; the child unmaps the reservation' {
   $env:LD_LIBRARY_PATH = NoDrive $a64
   A64Run "$a64/gesher-exec.exe" @('--elf', "$a64/arm64-fork-adversarial", 'arm64-fork-adversarial',

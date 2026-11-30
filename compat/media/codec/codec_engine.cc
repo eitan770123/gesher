@@ -132,7 +132,7 @@ const std::vector<CodecEntry>& CodecEngine::Codecs() {
     }
     for (const EncoderInfo& e : AvailableEncoders()) {
       all.push_back({"c2.gesher." + ShortName(e.mime) + ".encoder", e.mime, e.video, false,
-                     e.video ? 1920 : 0, e.video ? 1088 : 0, true});
+                     e.video ? 1920 : 0, e.video ? 1088 : 0, true, e.avc_profiles});
     }
     return all;
   }();
@@ -354,7 +354,8 @@ int CodecEngine::SubmitLiveControls(const Format& parameters) {
   // Suspending a surface encoder's input has a defined effect the worker does
   // not provide, so it is not reported as applied.
   if (suspend_input) return -ENOTSUP;
-  if ((has_bitrate && bitrate <= 0) || (request_sync && sync != 0)) return android::BAD_VALUE;
+  // ACodec requests a sync frame for the key whatever its value.
+  if (has_bitrate && bitrate <= 0) return android::BAD_VALUE;
   // Submission and application are separate. Only the worker interacts with
   // the backend, and it records a new target only after the backend accepts it.
   if (request_sync) force_key_ = true;
@@ -937,6 +938,8 @@ Format CodecEngine::EncoderOutputFormatLocked() const {
     AMediaFormat_setInt32(f.get(), "width", enc_params_.width);
     AMediaFormat_setInt32(f.get(), "height", enc_params_.height);
     AMediaFormat_setInt32(f.get(), "frame-rate", enc_params_.frame_rate);
+    AMediaFormat_setInt32(f.get(), "profile", enc_params_.profile == 0
+        ? kAvcProfileBaseline : enc_params_.profile);
     AMediaFormat_setInt32(f.get(), "bitrate", target_bitrate_.value_or(enc_params_.bitrate));
   } else {
     AMediaFormat_setInt32(f.get(), "sample-rate", static_cast<int32_t>(audio_params_.sample_rate));

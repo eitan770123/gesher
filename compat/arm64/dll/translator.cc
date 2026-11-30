@@ -40,6 +40,7 @@
 #include <mutex>
 #include <new>
 #include <shared_mutex>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -1442,9 +1443,194 @@ class Env final : public A64::UserCallbacks {
     return ok;
   }
 
+  // Linux arm64 EL0 CPU feature ID register emulation (arch/arm64/kernel/
+  // cpufeature.c is_emulated/emulate_id_reg/emulate_sys_reg, and
+  // Documentation/arch/arm64/cpu-feature-registers.rst): the kernel traps
+  // MRS Xt, S3_0_C0_C<CRm>_<op2> for CRm 0 and 2..7 and returns each register's
+  // user view; anything else stays SIGILL. The values describe the translated
+  // CPU, consistent with AT_HWCAP (kGuestHwcap): hidden fields carry the
+  // kernel's safe values and visible fields only what dynarmic executes.
+  static bool UserIdRegister(uint32_t crm, uint32_t op2, uint64_t* value) {
+    static_assert(kGuestHwcap == 0x8FB, "derive the ID registers from AT_HWCAP");
+    *value = 0;
+    if (crm == 0) {
+      switch (op2) {
+        // MIDR_EL1: there is no physical Arm core to report. 0 claims no
+        // implementer (0x00 is reserved for software use), as /proc/cpuinfo
+        // names none; REVIDR_EL1 is 0, as the kernel reports it.
+        case 0: case 6: return true;
+        case 5: *value = 0x80000000ull; return true;  // MPIDR_EL1: SYS_MPIDR_SAFE_VAL
+        default: return false;
+      }
+    }
+    if (crm == 1 || crm > 7) return false;
+    if (crm == 4 && op2 == 0) *value = 0x11;  // ID_AA64PFR0: EL0, EL1 AArch64; FP, AdvSIMD
+    if (crm == 5 && op2 == 0) *value = 0x6;   // ID_AA64DFR0: DebugVer safe value (ARMv8)
+    // ID_AA64ISAR0: AES with PMULL (2), SHA1 (1), SHA2 (1), CRC32 (1); no LSE.
+    if (crm == 6 && op2 == 0) *value = 0x11120;
+    // ID_AA64MMFR0: TGran4 and TGran64 hidden at their safe value (not implemented).
+    if (crm == 7 && op2 == 0) *value = 0xff000000ull;
+    // Every other register (the AArch32 ID registers of CRm 2..3 included) has
+    // no visible field the guest is offered: the kernel's user view is 0.
+    return true;
+  }
+
+  bool EmulateUserMrs(uint64_t pc, uint32_t insn, A64::Jit* jit) {
+    if ((insn & 0xfffff000u) != 0xd5380000u) return false;
+    uint64_t value = 0;
+    if (!UserIdRegister((insn >> 8) & 0xfu, (insn >> 5) & 0x7u, &value)) return false;
+    const uint32_t rt = insn & 0x1fu;
+    if (rt != 31) jit->SetRegister(rt, value);
+    // dynarmic's Interpret terminal continues dispatch at the PC set here.
+    jit->SetPC(pc + 4);
+    return true;
+  }
+
+  // FEAT_LSE atomics (ARMv8.1): dynarmic's A64 decoder lists them commented
+  // out, so they come here. AT_HWCAP does not offer HWCAP_ATOMICS, so code
+  // that checks (outline atomics) keeps its LL/SC paths, which dynarmic
+  // translates; this is for code built for ARMv8.1 or later that runs them
+  // unconditionally (Appdome's loader in Clalit, #683). Each is one host
+  // atomic operation; sequentially consistent covers every A/L ordering.
+  // The exclusive monitor compares values (Cas above), so a store-exclusive
+  // after one of these fails when the value changed, as after any other
+  // thread's plain store (an A-B-A pair, or a write of the value already
+  // there, leaves the reservation intact, which hardware would clear); a
+  // store is an event for WFE waiters, as a store-exclusive is.
+  template <typename T>
+  static T LseRmw(uint64_t a, uint32_t op, uint64_t operand) {
+    T* p = reinterpret_cast<T*>(a);
+    const T v = static_cast<T>(operand);
+    using S = std::make_signed_t<T>;
+    switch (op) {
+      case 0: return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST);                   // LDADD
+      case 1: return __atomic_fetch_and(p, static_cast<T>(~v), __ATOMIC_SEQ_CST);  // LDCLR
+      case 2: return __atomic_fetch_xor(p, v, __ATOMIC_SEQ_CST);                   // LDEOR
+      case 3: return __atomic_fetch_or(p, v, __ATOMIC_SEQ_CST);                    // LDSET
+      case 8: return __atomic_exchange_n(p, v, __ATOMIC_SEQ_CST);                  // SWP
+      default: break;
+    }
+    T old = __atomic_load_n(p, __ATOMIC_SEQ_CST);
+    for (;;) {
+      T next;
+      switch (op) {
+        case 4: next = static_cast<S>(old) > static_cast<S>(v) ? old : v; break;  // LDSMAX
+        case 5: next = static_cast<S>(old) < static_cast<S>(v) ? old : v; break;  // LDSMIN
+        case 6: next = old > v ? old : v; break;                                  // LDUMAX
+        default: next = old < v ? old : v; break;                                 // LDUMIN
+      }
+      if (__atomic_compare_exchange_n(p, &old, next, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+        return old;
+      }
+    }
+  }
+  // CAS: the value read, whether or not it was replaced.
+  template <typename T>
+  static T LseCas(uint64_t a, uint64_t expected, uint64_t value) {
+    T old = static_cast<T>(expected);
+    __atomic_compare_exchange_n(reinterpret_cast<T*>(a), &old, static_cast<T>(value), false,
+                                __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    return old;
+  }
+
+  // An access these instructions make must not cross a 16-byte boundary: Arm
+  // raises an alignment fault for one that does even with FEAT_LSE2 (without
+  // it, for any unaligned one), and Linux delivers SIGBUS BUS_ADRALN. On x86
+  // the host atomic would instead be a split lock, and a misaligned
+  // cmpxchg16b (CASP X) raises #GP, reported as a fault at address ~0.
+  [[noreturn]] static void LseAlignmentFault(uint64_t a) {
+    GuestCrash(kSigBus, 1, "BUS_ADRALN", a, "unaligned atomic access (LSE)");
+  }
+
+  bool EmulateLse(uint64_t pc, uint32_t insn, A64::Jit* jit) {
+    const uint32_t rs = (insn >> 16) & 0x1fu, rn = (insn >> 5) & 0x1fu, rt = insn & 0x1fu;
+    const uint32_t size = insn >> 30;
+    auto x = [&](uint32_t r) -> uint64_t { return r == 31 ? 0 : jit->GetRegister(r); };  // XZR
+    auto set = [&](uint32_t r, uint64_t value) {
+      if (r != 31) jit->SetRegister(r, value);
+    };
+    const uint64_t a = rn == 31 ? jit->GetSP() : jit->GetRegister(rn);
+    auto check_alignment = [&](uint64_t bytes) {
+      if ((a & 15u) + bytes > 16) LseAlignmentFault(a);
+    };
+    if ((insn & 0x3f200c00u) == 0x38200000u) {
+      // LD<op>, ST<op> (Rt = XZR), SWP and LDAPR: size 111 0 00 A R 1 Rs o3 opc 00 Rn Rt.
+      const uint32_t o3 = (insn >> 15) & 1u, opc = (insn >> 12) & 7u;
+      uint32_t op = opc;
+      if (o3 != 0) {
+        if (opc == 4 && rs == 31 && ((insn >> 22) & 3u) == 2u) {  // LDAPR (FEAT_LRCPC)
+          check_alignment(uint64_t{1} << size);
+          uint64_t value = 0;
+          switch (size) {
+            case 0: value = __atomic_load_n(reinterpret_cast<uint8_t*>(a), __ATOMIC_ACQUIRE); break;
+            case 1: value = __atomic_load_n(reinterpret_cast<uint16_t*>(a), __ATOMIC_ACQUIRE); break;
+            case 2: value = __atomic_load_n(reinterpret_cast<uint32_t*>(a), __ATOMIC_ACQUIRE); break;
+            default: value = __atomic_load_n(reinterpret_cast<uint64_t*>(a), __ATOMIC_ACQUIRE); break;
+          }
+          set(rt, value);
+          jit->SetPC(pc + 4);
+          return true;
+        }
+        if (opc != 0) return false;
+        op = 8;  // SWP
+      }
+      check_alignment(uint64_t{1} << size);
+      uint64_t old = 0;
+      switch (size) {
+        case 0: old = LseRmw<uint8_t>(a, op, x(rs)); break;
+        case 1: old = LseRmw<uint16_t>(a, op, x(rs)); break;
+        case 2: old = LseRmw<uint32_t>(a, op, x(rs)); break;
+        default: old = LseRmw<uint64_t>(a, op, x(rs)); break;
+      }
+      set(rt, old);
+    } else if ((insn & 0x3fa07c00u) == 0x08a07c00u) {
+      // CAS: size 001000 1 L 1 Rs o0 11111 Rn Rt; Rs gets the value read.
+      check_alignment(uint64_t{1} << size);
+      uint64_t old = 0;
+      switch (size) {
+        case 0: old = LseCas<uint8_t>(a, x(rs), x(rt)); break;
+        case 1: old = LseCas<uint16_t>(a, x(rs), x(rt)); break;
+        case 2: old = LseCas<uint32_t>(a, x(rs), x(rt)); break;
+        default: old = LseCas<uint64_t>(a, x(rs), x(rt)); break;
+      }
+      set(rs, old);
+    } else if ((insn & 0xbfa07c00u) == 0x08207c00u) {
+      // CASP: 0 sz 001000 0 L 1 Rs o0 11111 Rn Rt; even register pairs, the
+      // first one at the lower address. An odd register is UNDEFINED here.
+      if ((rs & 1u) != 0 || (rt & 1u) != 0) return false;
+      const bool pair64 = ((insn >> 30) & 1u) != 0;
+      check_alignment(pair64 ? 16 : 8);
+      if (pair64) {
+        using U128 = unsigned __int128;
+        U128 old = (static_cast<U128>(x(rs + 1)) << 64) | x(rs);
+        const U128 value = (static_cast<U128>(x(rt + 1)) << 64) | x(rt);
+        __atomic_compare_exchange_n(reinterpret_cast<U128*>(a), &old, value, false,
+                                    __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);  // cmpxchg16b
+        set(rs, static_cast<uint64_t>(old));
+        set(rs + 1, static_cast<uint64_t>(old >> 64));
+      } else {
+        uint64_t old = (x(rs + 1) << 32) | static_cast<uint32_t>(x(rs));
+        const uint64_t value = (x(rt + 1) << 32) | static_cast<uint32_t>(x(rt));
+        __atomic_compare_exchange_n(reinterpret_cast<uint64_t*>(a), &old, value, false,
+                                    __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+        set(rs, static_cast<uint32_t>(old));
+        set(rs + 1, old >> 32);
+      }
+    } else {
+      return false;
+    }
+    StoreExclusiveEvent(a);
+    jit->SetPC(pc + 4);
+    return true;
+  }
+
   void InterpreterFallback(uint64_t pc, size_t) override {
     uint32_t insn = 0;
-    if (InGuestCode(pc)) std::memcpy(&insn, reinterpret_cast<void*>(pc), 4);
+    if (InGuestCode(pc)) {
+      std::memcpy(&insn, reinterpret_cast<void*>(pc), 4);
+      if (EmulateUserMrs(pc, insn, CurrentJit())) return;
+      if (EmulateLse(pc, insn, CurrentJit())) return;
+    }
     char detail[112];
     std::snprintf(detail, sizeof(detail),
                   "instruction 0x%08x at 0x%llx is undefined or not supported by the translator",
@@ -1624,8 +1810,14 @@ class Env final : public A64::UserCallbacks {
     jit->SetFpsr(fpsr);
     uint64_t saved_stack_cur = stack_cur_;
     uint64_t sp = (stack_cur_ - 256 - nstack * 8) & ~uint64_t{15};
-    if (stack_base_ == nullptr || sp < reinterpret_cast<uint64_t>(stack_base_) + 0x20000 ||
-        (OnGuestStack(sp) && !EnsureStackCommitted(sp))) {
+    if (sp > signal_low_ && sp <= signal_high_) {
+      // A signal handler's frames on the application's alternate signal
+      // stack (EnterSignalStack): its own memory, which it sized.
+      if (sp - signal_low_ < 256) {
+        GuestCrash(kSigSegv, 2, "SEGV_ACCERR", sp, "alternate signal stack exhausted");
+      }
+    } else if (stack_base_ == nullptr || sp < reinterpret_cast<uint64_t>(stack_base_) + 0x20000 ||
+               (OnGuestStack(sp) && !EnsureStackCommitted(sp))) {
       GuestCrash(kSigSegv, 2, "SEGV_ACCERR", sp, "guest stack exhausted (nested callbacks)");
     }
     if (nstack != 0) std::memcpy(reinterpret_cast<void*>(sp), stack_args, nstack * 8);
@@ -1896,6 +2088,11 @@ class Env final : public A64::UserCallbacks {
     // live frames.
     uint64_t saved_stack_cur = stack_cur_;
     stack_cur_ = gsp;
+    // Guest code calling the host from off the alternate signal stack it was
+    // entered on has left that handler by siglongjmp.
+    if (signal_high_ != 0 && !(gsp > signal_low_ && gsp <= signal_high_)) {
+      signal_low_ = signal_high_ = 0;
+    }
     // For fault reports: which host function the guest is in, called from where.
     void* saved_host_fn = host_fn_;
     uint64_t saved_host_caller = host_caller_;
@@ -1936,6 +2133,9 @@ class Env final : public A64::UserCallbacks {
   uint8_t* stack_base_ = nullptr;
   uint64_t stack_top_ = 0;
   uint64_t stack_cur_ = 0;
+  // The alternate signal stack a guest handler runs on (EnterSignalStack);
+  // both 0 when none.
+  uint64_t signal_low_ = 0, signal_high_ = 0;
   std::atomic<uintptr_t> stack_committed_low_{0};
   A64::Vector last_v0_{0, 0};
   A64::Vector last_v1_{0, 0};
@@ -1980,6 +2180,33 @@ class Env final : public A64::UserCallbacks {
       state[1] = jit->GetFpsr();
     }
     return true;
+  }
+
+  // The stack pointer of the guest code that called the host function this
+  // thread is in (where a signal taken now interrupts it): false if none.
+  bool GuestStackPointer(uint64_t* sp) const {
+    if (depth_ == 0 || t_guest_running) return false;
+    *sp = stack_cur_;
+    return true;
+  }
+
+  // Around a guest signal handler with SA_ONSTACK (signal_bionic.cc): the
+  // next guest code entered on this thread, and what it calls back into,
+  // runs on the application's alternate stack [low, high); saved[3] keeps
+  // what LeaveSignalStack puts back. A handler that leaves by siglongjmp
+  // continues on its own frames below the entry, as for any callback.
+  void EnterSignalStack(uint64_t low, uint64_t high, uint64_t saved[3]) {
+    saved[0] = stack_cur_;
+    saved[1] = signal_low_;
+    saved[2] = signal_high_;
+    signal_low_ = low;
+    signal_high_ = high;
+    stack_cur_ = high & ~uint64_t{15};
+  }
+  void LeaveSignalStack(const uint64_t saved[3]) {
+    stack_cur_ = saved[0];
+    signal_low_ = saved[1];
+    signal_high_ = saved[2];
   }
 
   // The guest registers of the code running on this thread, or that called
@@ -2163,7 +2390,7 @@ void* MakeHostEntry(const void* fn) {
 }
 
 // --- acquire loads on read-only memory ---------------------------------------
-// dynarmic emits a fastmem acquire load (LDAR, LDARB, LDARH, LDAPR*, and the
+// dynarmic emits a fastmem acquire load (LDAR, LDARB, LDARH, and the
 // ordered 128-bit read) as a locked read-modify-write that leaves memory as it
 // was: `lock xadd [m], r` with r zeroed, or `lock cmpxchg16b [m]` with
 // rdx:rax = rcx:rbx = 0 (src/dynarmic/backend/x64/emit_x64_memory.h,
@@ -2173,7 +2400,8 @@ void* MakeHostEntry(const void* fn) {
 // the AArch64 load succeeds. CompleteOrderedLoad finishes such a load in the
 // handler: it reads the value, puts it where the instruction would, and
 // resumes after the instruction. Ordered stores are `xchg`, so the plain read
-// done here keeps the acquire/RCsc ordering the guest asked for.
+// done here keeps the acquire/RCsc ordering the guest asked for. (LDAPR is
+// not decoded by dynarmic; EmulateLse performs it as a plain acquire load.)
 enum class OrderedLoad {
   kNone,        // not one of dynarmic's ordered-load idioms
   kCompleted,   // done; resume after the instruction
@@ -3339,6 +3567,7 @@ void PrintGuestState() {
   const char* name = signo == kSigSegv ? "SIGSEGV"
                      : signo == kSigIll ? "SIGILL"
                      : signo == kSigTrap ? "SIGTRAP"
+                     : signo == kSigBus ? "SIGBUS"
                      : signo == kSigSys ? "SIGSYS"
                                        : "SIGABRT";
   std::fprintf(stderr,
@@ -3455,6 +3684,29 @@ extern "C" __declspec(dllexport) void gesher_arm64_print_guest_state() { PrintGu
 extern "C" __declspec(dllexport) int gesher_arm64_guest_context(void* sc) {
   Env* env = t_env_raw;
   return env != nullptr && env->GuestContext(static_cast<A64Sigcontext*>(sc)) ? 1 : 0;
+}
+
+// For signal_bionic.cc (sigaltstack's SS_ONSTACK, SA_ONSTACK delivery): the
+// stack pointer of the guest code that called into the host on this thread.
+// 0 if no guest code is under way on it.
+extern "C" __declspec(dllexport) int gesher_arm64_guest_sp(uint64_t* sp) {
+  Env* env = t_env_raw;
+  return env != nullptr && env->GuestStackPointer(sp) ? 1 : 0;
+}
+
+// For signal_bionic.cc, around a guest SA_ONSTACK handler: enter (1) runs
+// the next guest code entered on this thread on the alternate stack
+// [low, high), saving the previous state in saved[3]; enter (0) restores it.
+extern "C" __declspec(dllexport) int gesher_arm64_signal_stack(int enter, uint64_t low,
+                                                               uint64_t high, uint64_t* saved) {
+  if (enter != 0) {
+    ThreadEnv()->EnterSignalStack(low, high, saved);
+    return 1;
+  }
+  Env* env = t_env_raw;
+  if (env == nullptr) return 0;
+  env->LeaveSignalStack(saved);
+  return 1;
 }
 
 // For signal_bionic.cc, around a guest signal handler: saves (restore = 0)

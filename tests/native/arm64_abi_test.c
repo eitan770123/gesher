@@ -198,6 +198,7 @@ static long raw6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) 
 #include "raw_file_syscall_contract.inc"
 
 static void test_syscall_auxv(void) {
+  check("main thread gettid() == getpid()", gettid() == getpid());
   check("syscall(SYS_gettid) == gettid()", syscall(SYS_gettid) == gettid());
   int word = 0;
   check("syscall(SYS_futex, FUTEX_WAKE) == 0", syscall(SYS_futex, &word, 1 /* WAKE */, 1) == 0);
@@ -226,6 +227,19 @@ static void test_syscall_auxv(void) {
   unsigned long hw = getauxval(AT_HWCAP);
   check("getauxval(AT_HWCAP): FP, ASIMD; no LSE atomics",
         (hw & 3) == 3 && (hw & (1ul << 8)) == 0);
+  // HWCAP_CPUID: EL0 reads of the ID registers are emulated as Linux does
+  // (Documentation/arch/arm64/cpu-feature-registers.rst), with the values the
+  // hwcaps describe.
+  check("getauxval(AT_HWCAP): CPUID", (hw & (1ul << 11)) != 0);
+  unsigned long pfr0, isar0, mpidr, isar1;
+  __asm__ volatile("mrs %0, ID_AA64PFR0_EL1" : "=r"(pfr0));
+  __asm__ volatile("mrs %0, ID_AA64ISAR0_EL1" : "=r"(isar0));
+  __asm__ volatile("mrs %0, ID_AA64ISAR1_EL1" : "=r"(isar1));
+  __asm__ volatile("mrs %0, MPIDR_EL1" : "=r"(mpidr));
+  check("MRS ID_AA64PFR0_EL1: EL0/EL1 AArch64, FP and AdvSIMD implemented", pfr0 == 0x11);
+  check("MRS ID_AA64ISAR0_EL1: AES+PMULL, SHA1, SHA2, CRC32; no atomics", isar0 == 0x11120);
+  check("MRS ID_AA64ISAR1_EL1: no feature beyond the hwcaps", isar1 == 0);
+  check("MRS MPIDR_EL1: the kernel's safe value", mpidr == 0x80000000ul);
 }
 
 #include "raw_descriptor_syscall_contract.inc"
@@ -252,6 +266,298 @@ static void test_atomics(void) {
   int expected = 400000;
   check("atomic_compare_exchange_strong",
         atomic_compare_exchange_strong(&g_counter, &expected, 1) && atomic_load(&g_counter) == 1);
+}
+
+// --- LSE atomics ---------------------------------------------------------------------------
+// AT_HWCAP offers no HWCAP_ATOMICS, but code built for ARMv8.1+ (Appdome's
+// loader, #683) runs LSE instructions without asking; the translator
+// emulates them as host atomics.
+#define LSE_RMW(name, insn, type, w)                                                \
+  static type name(type* p, type v) {                                               \
+    type old;                                                                       \
+    __asm__ volatile(".arch_extension lse\n" insn " %" w "[v], %" w "[old], [%[p]]" \
+                     : [old] "=&r"(old) : [v] "r"(v), [p] "r"(p) : "memory");       \
+    return old;                                                                     \
+  }
+LSE_RMW(lse_ldaddal_w, "ldaddal", uint32_t, "w")
+LSE_RMW(lse_ldadd_x, "ldadd", uint64_t, "x")
+LSE_RMW(lse_ldclrb, "ldclrb", uint8_t, "w")
+LSE_RMW(lse_ldeorh, "ldeorh", uint16_t, "w")
+LSE_RMW(lse_ldseta_w, "ldseta", uint32_t, "w")
+LSE_RMW(lse_ldsmaxb, "ldsmaxb", uint8_t, "w")
+LSE_RMW(lse_ldsminlh, "ldsminlh", uint16_t, "w")
+LSE_RMW(lse_ldumax_w, "ldumax", uint32_t, "w")
+LSE_RMW(lse_ldumin_x, "ldumin", uint64_t, "x")
+LSE_RMW(lse_swpal_x, "swpal", uint64_t, "x")
+
+static void lse_stadd_w(uint32_t* p, uint32_t v) {
+  __asm__ volatile(".arch_extension lse\nstadd %w[v], [%[p]]" : : [v] "r"(v), [p] "r"(p) : "memory");
+}
+static uint32_t lse_casal_w(uint32_t* p, uint32_t expected, uint32_t value) {
+  __asm__ volatile(".arch_extension lse\ncasal %w[e], %w[v], [%[p]]"
+                   : [e] "+r"(expected) : [v] "r"(value), [p] "r"(p) : "memory");
+  return expected;
+}
+static uint8_t lse_casb(uint8_t* p, uint8_t expected, uint8_t value) {
+  uint32_t e = expected;
+  __asm__ volatile(".arch_extension lse\ncasb %w[e], %w[v], [%[p]]"
+                   : [e] "+r"(e) : [v] "r"((uint32_t)value), [p] "r"(p) : "memory");
+  return (uint8_t)e;
+}
+// CASPAL X: {x0, x1} expected (the values read come back), {x2, x3} new.
+static void lse_caspal_x(uint64_t* p, uint64_t* e0, uint64_t* e1, uint64_t v0, uint64_t v1) {
+  register uint64_t x0 __asm__("x0") = *e0;
+  register uint64_t x1 __asm__("x1") = *e1;
+  register uint64_t x2 __asm__("x2") = v0;
+  register uint64_t x3 __asm__("x3") = v1;
+  __asm__ volatile(".arch_extension lse\ncaspal x0, x1, x2, x3, [%[p]]"
+                   : "+r"(x0), "+r"(x1) : "r"(x2), "r"(x3), [p] "r"(p) : "memory");
+  *e0 = x0;
+  *e1 = x1;
+}
+static uint32_t lse_ldapr_w(uint32_t* p) {
+  uint32_t v;
+  __asm__ volatile(".arch_extension rcpc\nldapr %w[v], [%[p]]" : [v] "=r"(v) : [p] "r"(p) : "memory");
+  return v;
+}
+
+// LDADD W with Rs == Rt (Appdome's `ldadd w0, w0, [x1]`): the old value
+// replaces the operand.
+static uint32_t lse_ldadd_w_same(uint32_t* p, uint32_t v) {
+  __asm__ volatile(".arch_extension lse\nldadd %w[v], %w[v], [%[p]]" : [v] "+r"(v) : [p] "r"(p) : "memory");
+  return v;
+}
+// A W-sized result clears bits 63:32 of Xt: Xt holds all ones before.
+static uint64_t lse_ldsmax_w_x(uint32_t* p, uint32_t v) {
+  uint64_t old = ~0ull;
+  __asm__ volatile(".arch_extension lse\nldsmax %w[v], %w[old], [%[p]]"
+                   : [old] "+r"(old) : [v] "r"(v), [p] "r"(p) : "memory");
+  return old;
+}
+static uint64_t lse_cas_x(uint64_t* p, uint64_t expected, uint64_t value) {
+  __asm__ volatile(".arch_extension lse\ncas %[e], %[v], [%[p]]"
+                   : [e] "+r"(expected) : [v] "r"(value), [p] "r"(p) : "memory");
+  return expected;
+}
+// CASP W: {w4, w5} expected (the words read come back), {w6, w7} new.
+static void lse_casp_w(uint32_t* p, uint32_t* e0, uint32_t* e1, uint32_t v0, uint32_t v1) {
+  register uint64_t x4 __asm__("x4") = *e0;
+  register uint64_t x5 __asm__("x5") = *e1;
+  register uint64_t x6 __asm__("x6") = v0;
+  register uint64_t x7 __asm__("x7") = v1;
+  __asm__ volatile(".arch_extension lse\ncasp w4, w5, w6, w7, [%[p]]"
+                   : "+r"(x4), "+r"(x5) : "r"(x6), "r"(x7), [p] "r"(p) : "memory");
+  *e0 = (uint32_t)x4;
+  *e1 = (uint32_t)x5;
+}
+static uint64_t lse_ldaprb_x(uint8_t* p) {
+  uint64_t v = ~0ull;
+  __asm__ volatile(".arch_extension rcpc\nldaprb %w[v], [%[p]]" : [v] "+r"(v) : [p] "r"(p) : "memory");
+  return v;
+}
+
+static uint32_t g_lse_counter;
+static void* lse_adder(void* arg) {
+  for (int i = 0; i < 50000; ++i) {
+    if (arg != NULL) {
+      lse_ldaddal_w(&g_lse_counter, 1);
+    } else {
+      __atomic_fetch_add(&g_lse_counter, 1, __ATOMIC_SEQ_CST);  // LL/SC (no HWCAP_ATOMICS)
+    }
+  }
+  return NULL;
+}
+
+static void test_lse_atomics(void) {
+  uint32_t w = 40;
+  uint64_t xv = 1;
+  check("LDADDAL W returns the old value and adds", lse_ldaddal_w(&w, 2) == 40 && w == 42);
+  check("LDADD X wraps at 64 bits", lse_ldadd_x(&xv, ~0ull) == 1 && xv == 0);
+  uint8_t b = 0xff;
+  check("LDCLRB clears bits", lse_ldclrb(&b, 0x0f) == 0xff && b == 0xf0);
+  uint16_t h = 0x00ff;
+  check("LDEORH flips bits", lse_ldeorh(&h, 0xffff) == 0x00ff && h == 0xff00);
+  w = 0x10;
+  check("LDSETA W sets bits", lse_ldseta_w(&w, 0x01) == 0x10 && w == 0x11);
+  b = (uint8_t)-5;
+  check("LDSMAXB compares bytes as signed", lse_ldsmaxb(&b, 3) == (uint8_t)-5 && b == 3);
+  h = 7;
+  check("LDSMINLH compares halves as signed",
+        lse_ldsminlh(&h, (uint16_t)-2) == 7 && h == (uint16_t)-2);
+  w = 0x80000000u;
+  check("LDUMAX W compares as unsigned", lse_ldumax_w(&w, 5) == 0x80000000u && w == 0x80000000u);
+  xv = 9;
+  check("LDUMIN X keeps the smaller", lse_ldumin_x(&xv, 4) == 9 && xv == 4);
+  xv = 0x1122334455667788ull;
+  check("SWPAL X exchanges", lse_swpal_x(&xv, 7) == 0x1122334455667788ull && xv == 7);
+  w = 1;
+  lse_stadd_w(&w, 2);
+  check("STADD (Rt = XZR) stores", w == 3);
+  w = 5;
+  check("CASAL W replaces a matching value", lse_casal_w(&w, 5, 6) == 5 && w == 6);
+  check("CASAL W returns a mismatching value unchanged", lse_casal_w(&w, 5, 9) == 6 && w == 6);
+  b = 0x80;
+  check("CASB compares bytes", lse_casb(&b, 0x80, 0x01) == 0x80 && b == 0x01);
+  _Alignas(16) uint64_t pair[2] = {10, 20};
+  uint64_t e0 = 10, e1 = 20;
+  lse_caspal_x(pair, &e0, &e1, 30, 40);
+  int casp_ok = e0 == 10 && e1 == 20 && pair[0] == 30 && pair[1] == 40;
+  e0 = 10;
+  e1 = 20;
+  lse_caspal_x(pair, &e0, &e1, 50, 60);
+  check("CASPAL X pair: replaces a match, returns a mismatch",
+        casp_ok && e0 == 30 && e1 == 40 && pair[0] == 30 && pair[1] == 40);
+  w = 77;
+  check("LDAPR W loads", lse_ldapr_w(&w) == 77);
+  w = 10;
+  check("LDADD W with Rs == Rt returns the old value", lse_ldadd_w_same(&w, 5) == 10 && w == 15);
+  w = (uint32_t)-7;
+  check("LDSMAX W compares as signed and clears Xt's upper half",
+        lse_ldsmax_w_x(&w, (uint32_t)-3) == (uint32_t)-7 && w == (uint32_t)-3);
+  xv = 0x8000000000000001ull;
+  check("CAS X replaces a matching value",
+        lse_cas_x(&xv, 0x8000000000000001ull, 2) == 0x8000000000000001ull && xv == 2);
+  _Alignas(8) uint32_t wpair[2] = {1, 2};
+  uint32_t we0 = 1, we1 = 2;
+  lse_casp_w(wpair, &we0, &we1, 3, 4);
+  int caspw_ok = we0 == 1 && we1 == 2 && wpair[0] == 3 && wpair[1] == 4;
+  we0 = 4;
+  we1 = 3;
+  lse_casp_w(wpair, &we0, &we1, 5, 6);
+  check("CASP W pair: first register at the lower address",
+        caspw_ok && we0 == 3 && we1 == 4 && wpair[0] == 3 && wpair[1] == 4);
+  b = 0xab;
+  check("LDAPRB zero-extends into Xt", lse_ldaprb_x(&b) == 0xab);
+
+  pthread_t t[4];
+  g_lse_counter = 0;
+  for (int i = 0; i < 4; ++i) pthread_create(&t[i], NULL, lse_adder, (i & 1) ? (void*)1 : NULL);
+  for (int i = 0; i < 4; ++i) pthread_join(t[i], NULL);
+  check("LDADDAL and LL/SC increments from 4 threads", g_lse_counter == 200000);
+}
+
+// --- pthread mutexes shared with a library's own copy of bionic's mutex code ---------------
+// Appdome's loader (#683) locks a mutex with its own copy of bionic's
+// NormalMutexLock (state word 0, futex system calls) and passes it to libc's
+// pthread_cond_wait; the libc functions must use bionic's layout and futex.
+#define FUTEX_WAIT_PRIVATE_OP 128
+#define FUTEX_WAKE_PRIVATE_OP 129
+
+static atomic_int* mutex_state(pthread_mutex_t* m) { return (atomic_int*)m; }
+
+// bionic's NormalMutexLock with a timeout per wait: 1 if taken, 0 if not.
+static int own_lock(pthread_mutex_t* m, int timeout_ms) {
+  atomic_int* s = mutex_state(m);
+  int expected = 0;
+  if (atomic_compare_exchange_strong(s, &expected, 1)) return 1;
+  struct timespec ts = {timeout_ms / 1000, (timeout_ms % 1000) * 1000000L};
+  while (atomic_exchange(s, 2) != 0) {
+    if (raw6(SYS_futex, (long)s, FUTEX_WAIT_PRIVATE_OP, 2, (long)&ts, 0, 0) == -ETIMEDOUT) return 0;
+  }
+  return 1;
+}
+static void own_unlock(pthread_mutex_t* m) {
+  if (atomic_exchange(mutex_state(m), 0) == 2) {
+    raw6(SYS_futex, (long)mutex_state(m), FUTEX_WAKE_PRIVATE_OP, 1, 0, 0, 0);
+  }
+}
+static long elapsed_ms(const struct timespec* since) {
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  return (now.tv_sec - since->tv_sec) * 1000 + (now.tv_nsec - since->tv_nsec) / 1000000;
+}
+
+struct cond_case {
+  pthread_mutex_t mutex;
+  pthread_cond_t cond;
+  atomic_int locked, done, finished;
+};
+static void* own_lock_cond_waiter(void* arg) {
+  struct cond_case* k = arg;
+  if (!own_lock(&k->mutex, 5000)) return NULL;
+  atomic_store(&k->locked, 1);
+  while (!atomic_load(&k->done)) pthread_cond_wait(&k->cond, &k->mutex);
+  int relocked = (atomic_load(mutex_state(&k->mutex)) & 3) != 0;
+  own_unlock(&k->mutex);
+  atomic_store(&k->finished, relocked ? 1 : 2);
+  return NULL;
+}
+static void* timed_pthread_lock(void* arg) {
+  pthread_mutex_t* m = arg;
+  struct timespec start, deadline;
+  clock_gettime(CLOCK_MONOTONIC, &start);
+  deadline = start;
+  deadline.tv_sec += 3;
+  int r = pthread_mutex_timedlock_monotonic_np(m, &deadline);
+  long ms = elapsed_ms(&start);
+  if (r == 0) pthread_mutex_unlock(m);
+  return (void*)(intptr_t)(r == 0 && ms < 2000);
+}
+static void* timed_own_lock(void* arg) {
+  pthread_mutex_t* m = arg;
+  int taken = own_lock(m, 3000);
+  if (taken) own_unlock(m);
+  return (void*)(intptr_t)taken;
+}
+
+static void test_bionic_mutex_layout(void) {
+  pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+  pthread_mutex_lock(&m);
+  int locked = atomic_load(mutex_state(&m));
+  pthread_mutex_unlock(&m);
+  check("pthread_mutex_lock: bionic's state word", locked == 1 && atomic_load(mutex_state(&m)) == 0);
+  int own = own_lock(&m, 1000);
+  check("a mutex its own code locked is busy for trylock", own && pthread_mutex_trylock(&m) == EBUSY);
+  if (own) own_unlock(&m);
+
+  pthread_mutex_t r = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+  int* words = (int*)&r;
+  pthread_mutex_lock(&r);
+  pthread_mutex_lock(&r);
+  int twice = words[0] == ((1 << 14) | 4 | 1) && words[1] == gettid();
+  pthread_mutex_unlock(&r);
+  pthread_mutex_unlock(&r);
+  check("recursive mutex: bionic's counter and owner words",
+        twice && words[0] == (1 << 14) && words[1] == 0);
+
+  static struct cond_case k = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0};
+  pthread_t waiter;
+  pthread_create(&waiter, NULL, own_lock_cond_waiter, &k);
+  while (!atomic_load(&k.locked)) usleep(1000);
+  int got = own_lock(&k.mutex, 3000);
+  check("pthread_cond_wait releases a mutex locked by its own code", got);
+  atomic_store(&k.done, 1);
+  pthread_cond_signal(&k.cond);
+  if (got) own_unlock(&k.mutex);
+  // pthread_cond_wait's relock has no timeout: a lost wake leaves the waiter
+  // blocked, so wait for it with one and fail rather than hang the checks.
+  struct timespec since;
+  clock_gettime(CLOCK_MONOTONIC, &since);
+  while (!atomic_load(&k.finished) && elapsed_ms(&since) < 5000) usleep(1000);
+  int finished = atomic_load(&k.finished);
+  if (finished) {
+    pthread_join(waiter, NULL);
+  } else {
+    pthread_detach(waiter);
+  }
+  check("pthread_cond_wait takes that mutex back", finished == 1);
+
+  pthread_mutex_t shared = PTHREAD_MUTEX_INITIALIZER;
+  pthread_t t;
+  void* ok = NULL;
+  own_lock(&shared, 1000);
+  pthread_create(&t, NULL, timed_pthread_lock, &shared);
+  usleep(200000);
+  own_unlock(&shared);
+  pthread_join(t, &ok);
+  check("a futex system call wakes pthread_mutex_lock", ok != NULL);
+  pthread_mutex_lock(&shared);
+  pthread_create(&t, NULL, timed_own_lock, &shared);
+  usleep(200000);
+  pthread_mutex_unlock(&shared);
+  ok = NULL;
+  pthread_join(t, &ok);
+  check("pthread_mutex_unlock wakes a futex system call", ok != NULL);
 }
 
 // --- va_list -----------------------------------------------------------------------------
@@ -933,6 +1239,8 @@ int gesher_selftest(const char* dir) {
   test_syscall_auxv();
   test_raw_file_syscalls();
   test_atomics();
+  test_lse_atomics();
+  test_bionic_mutex_layout();
   test_raw_descriptor_syscalls(raw_svc2);
   test_va_list();
   test_call_abi();

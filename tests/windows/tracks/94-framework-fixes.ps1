@@ -472,7 +472,7 @@ $appOpsCode = $LASTEXITCODE
 Check 'services: AppOps defaults, authority, attributed delivery, foreground lifecycle and signed persistence' {
   $global:LASTEXITCODE = $appOpsCode
   $appOpsOut
-} @('AppOpsContractTest all passed: 494 checks; binder=true')
+} @('AppOpsContractTest all passed: 519 checks; binder=true')
 
 $specialAccessOut = FixesRun ($dvmFixes + 'gesher.services.ServiceFixtureRunner' + 'SpecialAccessTest') 90
 $specialAccessCode = $LASTEXITCODE
@@ -641,7 +641,7 @@ Check 'services: android.view.RenderNode and DisplayListCanvas (pre-API-29 names
 Check 'services: android.net.nsd.NsdManager (the Connectivity module''s API) on the boot class path' {
   $global:LASTEXITCODE = $fixesCode
   $fixesOut
-} @('FrameworkFixesTest: android.net.nsd.NsdManager: discovery starts, registration fails through its listener, unregistering does not throw',
+} @('FrameworkFixesTest: android.net.nsd.NsdManager: discovery starts, registration is withdrawn through its listener, unregistering does not throw',
   'FrameworkFixesTest all passed')
 Check 'services: a split APK install takes its native libraries and ABI from the ABI split (config.arm64_v8a.apk)' {
   $global:LASTEXITCODE = $fixesCode
@@ -702,6 +702,7 @@ Check 'services: HandlerThread.quit with tracing off (MessageQueue''s Perfetto c
 # its own bounded ART process, preserving its exit status as well as its marker.
 foreach ($fixture in @(
   @('DomainVerificationContractTest', 'domain verification empty records and honest mutation results'),
+  @('AppLinksContractTest', 'verified App Links resolution, user choices, signer change and uninstall revocation'),
   @('GmsSetupContractTest', 'GMS foreground idle accounting and reserved account visibility policy'),
   @('NdefDataContractTest', 'NDEF bytes, helpers, malformed input and native Parcel round trips'),
   @('PowerWakeLockCallbackTest', 'wake lock listener callbacks, real held state and token lifetime'),
