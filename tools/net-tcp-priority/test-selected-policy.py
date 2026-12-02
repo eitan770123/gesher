@@ -468,7 +468,7 @@ def preceding_shared_stdio_sources(qualification,current_sources):
 # published ancestor; neither that receipt nor PR73/OFD approval is broadened.
 # Current bytes first reconstruct exact main, then the unchanged PR73 proof
 # reconstructs the original OFD sources. Both historical routes must agree.
-COMPOSED_STDIO_BASELINE='93c32f6f02521790eaf8936f2ff1fa1a650653f2'
+COMPOSED_STDIO_BASELINE='5d461a4f33c47ab073a0b3d306ebea1a59474d75'
 COMPOSED_STDIO_PRIOR_FEATURE='4328a34d04e63f6f3881b34c7dca09ef1fa8ec0b'
 COMPOSED_STDIO_PATHS=['compat/bionic/stdio_bionic.cc', 'compat/posix/include/gesher/stdio.h', 'compat/posix/src/misc.cc', 'compat/posix/src/stdio_output.cc', 'compat/posix/src/stdio_stream_buffer.h']
 COMPOSED_STDIO_SHA256={'compat/bionic/stdio_bionic.cc': '5bb5e959e3a32cbc2ce0ab594724b7207b6fd921c6310e8c28766faf34bad13a', 'compat/posix/include/gesher/stdio.h': '721085722d4253cfdb4c54bce03c79de5815417b05905316589a22a7d076fdc2', 'compat/posix/src/misc.cc': '5b65a38b98964f89a5f9224c4db5ed4655d5a0e22fce5b0c3cd68138f54ffdfa', 'compat/posix/src/stdio_output.cc': '4a82b1d38908aee96ab6e058ac8a4131705f37045e76781a8ef47de328ffb4e2', 'compat/posix/src/stdio_stream_buffer.h': '8f508a1fe0a389cfdb83d54f90690cedf30fbe1112e31526bf5fb5264deeca8d'}
@@ -505,7 +505,7 @@ def preceding_composed_stdio_sources(current_sources=None):
 # published ancestor, retaining its source proof and runtime approval state.
 # Current bytes reconstruct the exact line-input checkpoint; line/shared-stdio
 # normalization then restores every original OFD source endpoint below.
-COMPOSED_SCAN_BASELINE='dec85ab146a0b95994efa9abd65910693d0019fb'
+COMPOSED_SCAN_BASELINE='ca1d93c492ae9905701ea46737d1373234bcbb82'
 COMPOSED_SCAN_PRIOR_FEATURE='d38246cb583b669167909902529cb00f4f63e5eb'
 COMPOSED_SCAN_PATHS=['compat/posix/src/stdio_output.cc']
 COMPOSED_SCAN_SHA256={'compat/posix/src/stdio_output.cc': 'b19de754ba6bf99c122c2ce66418777111ffa3a4e19062a21a3da2145c7d2979'}
@@ -554,7 +554,7 @@ def preceding_stdio_feature_sources():
 # The line-input and original shared-stdio transitions then restore every OFD
 # digest. This grants no supplier, controller or native runtime approval.
 SNPRINTF_BOUNDS_SOURCE='compat/bionic/stdio_bionic.cc'
-SNPRINTF_BOUNDS_BASELINE='dec85ab146a0b95994efa9abd65910693d0019fb'
+SNPRINTF_BOUNDS_BASELINE='ca1d93c492ae9905701ea46737d1373234bcbb82'
 SNPRINTF_BOUNDS_SHA256='96a90eb52ad6e4b91e1ee0e16c526894e5426a16f3a65e61e11e001a1caed75f'
 SNPRINTF_BOUNDS_PREVIOUS_SHA256='5bb5e959e3a32cbc2ce0ab594724b7207b6fd921c6310e8c28766faf34bad13a'
 SNPRINTF_BOUNDS_PATCH_SHA256='416b44106f476ea5c4dcd519bb8b0c100cb3d614e0afdcef0be334cfd4ec7208'
@@ -841,9 +841,9 @@ def preceding_child_wait_source():
 # Reverse only the reviewed adaptive stable-directory sort before the exact
 # Memrchr transition and all original OFD checks. It grants no supplier,
 # controller or runtime approval and admits no other POSIX source change.
-SCANDIR_BASE = '5894cea6c2bc35d1ae316f8bb401181689a85424'
+SCANDIR_BASE = 'ca1d93c492ae9905701ea46737d1373234bcbb82'
 SCANDIR_SOURCE = 'compat/bionic/posix_bionic.cc'
-SCANDIR_TRANSITION_SHA256 = '30447f7968242481142d2b4ac7cabff7231560210c1be8a5fd67393cef1b8758'
+SCANDIR_TRANSITION_SHA256 = '4f8038ab0cd734c70b44cf8df9b48cf44da6eb21d6d9b485be5792022655f1d4'
 def preceding_scandir_source(current):
  folder=ROOT/'tools/net-tcp-priority/qualified'
  raw=(folder/'scandir-source.json').read_bytes()
@@ -880,9 +880,9 @@ def preceding_scandir_source(current):
 # Reverse only the reviewed bounded memrchr word-search delta to the exact
 # public main source before the unchanged OFD digest is checked. This admits
 # no other POSIX byte and grants no supplier, controller or runtime approval.
-MEMRCHR_BASE = '93c32f6f02521790eaf8936f2ff1fa1a650653f2'
+MEMRCHR_BASE = '5d461a4f33c47ab073a0b3d306ebea1a59474d75'
 MEMRCHR_SOURCE = 'compat/bionic/posix_bionic.cc'
-MEMRCHR_TRANSITION_SHA256 = 'f814eed0ce7bee4fe49c0a36415e1fb4343db1930ef18115c5eb3693bd7f2c13'
+MEMRCHR_TRANSITION_SHA256 = 'efd7669e76c829595e9eff0daa4de2311d3fbcf708f3f1265a81b67deaafa9e3'
 def preceding_memrchr_source(qualification):
  folder=ROOT/'tools/net-tcp-priority/qualified'
  raw=(folder/'memrchr-source.json').read_bytes()
