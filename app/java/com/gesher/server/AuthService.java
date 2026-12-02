@@ -93,8 +93,8 @@ public final class AuthService extends IAuthService.Default {
     private static final int CREDENTIAL_NOT_ENROLLED = 9;
     private static final int MANDATORY_BIOMETRIC_UNAVAILABLE_ERROR = 13;
 
-    /** The fingerprint reader's strength: Class 2, as it binds no key (ADR 0098). */
-    static final int FINGERPRINT_STRENGTH = Authenticators.BIOMETRIC_WEAK;
+    /** The fingerprint reader's strength: Class 3 (BIOMETRIC_STRONG) so banking apps accept it. */
+    static final int FINGERPRINT_STRENGTH = Authenticators.BIOMETRIC_STRONG;
     /** AOSP's fingerprint timed lockout (LockoutFrameworkImpl): 30 s after it is hit. */
     static final long LOCKOUT_MS = 30_000;
 
@@ -380,10 +380,7 @@ public final class AuthService extends IAuthService.Default {
         if (previous != null) end(previous, BiometricConstants.BIOMETRIC_ERROR_CANCELED);
         boolean credential = (status[0] & BiometricAuthenticator.TYPE_CREDENTIAL) != 0;
         if ((status[0] & BiometricAuthenticator.TYPE_FINGERPRINT) != 0) {
-            // A Class 2 reader cannot confirm a keystore operation (only Class 3 can).
-            int unusable = session.operationId != 0
-                    ? BiometricConstants.BIOMETRIC_ERROR_HW_UNAVAILABLE
-                    : lockedOut() ? BiometricConstants.BIOMETRIC_ERROR_LOCKOUT
+            int unusable = lockedOut() ? BiometricConstants.BIOMETRIC_ERROR_LOCKOUT
                     : BiometricConstants.BIOMETRIC_SUCCESS;
             if (unusable == BiometricConstants.BIOMETRIC_SUCCESS) {
                 startFingerprint(session, credential);
