@@ -55,6 +55,7 @@ public final class PackageBundlesTest {
         deliveryTypes(work);
         limits(work);
         universalSet(work);
+        plainSetAbiFiltering(work);
         xapkManifest(work);
         encrypted(work);
         System.out.println("PackageBundlesTest all passed: " + checks + " checks");
@@ -422,7 +423,31 @@ public final class PackageBundlesTest {
         File plain = zip(work, "plain-set.xapk", entries("base.apk", "split_config.x86_64.apk", "icon.png"));
         try (ZipFile zip = new ZipFile(plain)) {
             expect(PackageBundles.select(zip, PackageBundles.Device.gesher(36)),
-                    "Without toc.pb every APK entry is the install", "base.apk", "split_config.x86_64.apk");
+                    "Without toc.pb every non-ABI APK entry is the install, and the only ABI split",
+                    "base.apk", "split_config.x86_64.apk");
+        }
+    }
+
+    /** An archive without toc.pb or manifest.json: ABI config splits are filtered to the device's best. */
+    private static void plainSetAbiFiltering(File work) throws Exception {
+        Map<String, byte[]> files = entries("base.apk", "split_config.x86_64.apk", "split_config.arm64_v8a.apk",
+                "split_config.mdpi.apk", "split_config.en.apk");
+        File set = zip(work, "plain-abi.apkm", files);
+        try (ZipFile zip = new ZipFile(set)) {
+            expect(PackageBundles.select(zip, PackageBundles.Device.gesher(36)),
+                    "Without toc.pb only the best ABI split is installed; density and language splits stay",
+                    "base.apk", "split_config.x86_64.apk", "split_config.mdpi.apk", "split_config.en.apk");
+            expect(PackageBundles.select(zip,
+                            new PackageBundles.Device(36, new String[] {"arm64-v8a"}, 0, null)),
+                    "An arm64-only device gets the arm64 split, not x86_64",
+                    "base.apk", "split_config.arm64_v8a.apk", "split_config.mdpi.apk", "split_config.en.apk");
+        }
+        Map<String, byte[]> legacy = entries("base.apk", "split_config.armeabi_v7a.apk");
+        File old = zip(work, "plain-32bit.apkm", legacy);
+        try (ZipFile zip = new ZipFile(old)) {
+            expect(PackageBundles.select(zip, PackageBundles.Device.gesher(36)),
+                    "An app with native code only for another ABI keeps its split, for NO_MATCHING_ABIS",
+                    "base.apk", "split_config.armeabi_v7a.apk");
         }
     }
 
@@ -452,7 +477,7 @@ public final class PackageBundlesTest {
                 .getBytes(StandardCharsets.UTF_8));
         try (ZipFile zip = new ZipFile(zip(work, "single.xapk", single))) {
             expect(PackageBundles.select(zip, PackageBundles.Device.gesher(36)),
-                    "Without split_apks every APK entry is the install", "com.example.apk");
+                    "Without split_apks the APK entry is the install", "com.example.apk");
             check(PackageBundles.expansions(zip).isEmpty(), "No expansion files invented");
         }
         // Some tools write a UTF-8 byte order mark before the JSON.
@@ -500,3 +525,4 @@ public final class PackageBundlesTest {
         check(!PackageBundles.isBundle(file), "An encrypted ZIP was classified as a bundle");
     }
 }
+
