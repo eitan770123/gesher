@@ -145,6 +145,42 @@ class ContextTest(unittest.TestCase):
         self.assertFalse(wanted['canonical_authority'])
         self.assertEqual(wanted['context']['GITHUB_REPOSITORY_ID'], '1460486951')
 
+    def test_standalone_eitan770123_repository_is_accepted_without_fork_source(self):
+        # Explicit owner-approved exception (2026-12-03): eitan770123/gesher
+        # is a standalone private copy, not a fork, and the canonical
+        # upstream is unreachable. Only this exact repository/id is
+        # accepted without a fork source.
+        sha = 'a' * 40
+        repository = dict(id=1475901050, full_name='eitan770123/gesher', fork=False)
+        env = dict(GITHUB_ACTIONS='true', GITHUB_JOB='compile', GITHUB_SHA=sha,
+                   GITHUB_WORKFLOW_SHA=sha, GITHUB_REPOSITORY=repository['full_name'],
+                   GITHUB_REPOSITORY_ID=str(repository['id']), GITHUB_RUN_ID='45054400000',
+                   GITHUB_RUN_ATTEMPT='1', GITHUB_EVENT_NAME='workflow_dispatch',
+                   GITHUB_REF='refs/heads/diagnostic/tcp', GITHUB_WORKFLOW='ci',
+                   GITHUB_WORKFLOW_REF=repository['full_name'] + '/.github/workflows/ci.yml@refs/heads/diagnostic/tcp',
+                   GESHER_COHERENT_TCP_AUTHORIZED_SOURCE=sha,
+                   GESHER_COHERENT_TCP_POLICY_REF=repository['full_name'] + '/.github/workflows/ci.yml@' + sha,
+                   TCP_SUPPLIER_ROLE='selected-minimum')
+        event = dict(repository=copy.deepcopy(repository))
+        run = dict(id=45054400000, run_attempt=1, head_sha=sha, event='workflow_dispatch',
+                   repository=copy.deepcopy(repository), head_repository=copy.deepcopy(repository),
+                   name='ci', path='.github/workflows/ci.yml', head_branch='diagnostic/tcp')
+        wanted = identity.validate(env, event, repository, run, env['GITHUB_SHA'], 'compile')
+        self.assertEqual(wanted['context']['GITHUB_REPOSITORY'], 'eitan770123/gesher')
+        self.assertEqual(wanted['context']['GITHUB_REPOSITORY_ID'], '1475901050')
+        self.assertFalse(wanted['canonical_authority'])
+        identity.check_descriptor(wanted)
+        # The exception is narrow: any other non-fork repository still fails.
+        other = dict(id=999, full_name='someone/else', fork=False)
+        with self.assertRaises(RuntimeError):
+            identity.validate(dict(env, GITHUB_REPOSITORY=other['full_name'],
+                                   GITHUB_REPOSITORY_ID=str(other['id']),
+                                   GITHUB_WORKFLOW_REF=other['full_name'] + '/.github/workflows/ci.yml@refs/heads/diagnostic/tcp',
+                                   GESHER_COHERENT_TCP_POLICY_REF=other['full_name'] + '/.github/workflows/ci.yml@' + sha),
+                              dict(repository=copy.deepcopy(other)), copy.deepcopy(other),
+                              dict(run, repository=copy.deepcopy(other), head_repository=copy.deepcopy(other)),
+                              sha, 'compile')
+
     def test_every_missing_or_wrong_environment_identity_rejected(self):
         env, event, repo, run = fixture()
         for key in env:
