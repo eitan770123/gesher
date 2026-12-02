@@ -110,7 +110,10 @@ public final class PackageBundles {
      * bundletool APK set (it has {@code toc.pb}), those {@code device} gets, as
      * {@code bundletool install-apks} chooses them ({@link ApkSetToc}); for an XAPK whose
      * {@code manifest.json} lists {@code split_apks}, those files; otherwise every
-     * {@code .apk} entry, in archive order.
+     * {@code .apk} entry, in archive order, except the ABI config splits other than the
+     * device's best (see {@link #filterAbiSplits}): an archive without an index holds
+     * every ABI's native code, and installing them all makes the package run as the
+     * first ABI in {@link NativeLibs#SUPPORTED} even when that ABI's code is broken.
      */
     public static List<String> select(ZipFile zip, Device device) throws IOException {
         ZipEntry toc = zip.getEntry("toc.pb");
@@ -132,7 +135,66 @@ public final class PackageBundles {
             ZipEntry entry = e.nextElement();
             if (!entry.isDirectory() && entry.getName().endsWith(".apk")) paths.add(entry.getName());
         }
-        return paths;
+        return filterAbiSplits(paths, device);
+    }
+
+    /** ABIs a split can name that Gesher cannot run; kept only when no supported ABI split exists. */
+    private static final Set<String> OTHER_ABIS = Set.of("armeabi", "armeabi-v7a", "x86",
+            "mips", "mips64", "riscv64");
+
+    /**
+     * The ABI an ABI config split names, from its archive entry name: the token after
+     * {@code config.} in {@code split_config.<abi>.apk} or {@code config.<abi>.apk}, in
+     * {@link NativeLibs#SUPPORTED} spelling, or null when the entry is not an ABI split
+     * (the base APK, a density or language split). The manifest split name of such a
+     * file is {@code config.<abi>}, so the file name carries the same split the manifest
+     * names, and the installer names the installed file from the manifest in any case.
+     * The manifest itself cannot be read here: this class compiles with a plain JDK
+     * (tools/test_package_bundles.py compiles only this file, ApkSetToc and NativeLibs),
+     * and the manifest parser needs the framework (ApkPackage.splitName).
+     */
+    static String abiOfEntry(String path) {
+        String leaf = path.substring(path.lastIndexOf('/') + 1);
+        if (!leaf.endsWith(".apk")) return null;
+        String stem = leaf.substring(0, leaf.length() - ".apk".length());
+        int at = stem.indexOf("config.");
+        if (at < 0) return null;
+        String token = stem.substring(at + "config.".length());
+        if (token.isEmpty() || token.contains(".")) return null;
+        String abi = token.replace('_', '-');
+        for (String supported : NativeLibs.SUPPORTED) {
+            if (supported.replace('_', '-').equals(abi)) return supported;
+        }
+        return OTHER_ABIS.contains(abi) ? abi : null;
+    }
+
+    /**
+     * {@code paths} with every ABI config split but the device's best removed: the base
+     * APK and the density and language splits are all kept, as before, and so is every
+     * split of the winning ABI (a bundle may hold several modules' splits for it).
+     * When no split names an ABI the device runs, everything is kept, so an app with
+     * native code only for another ABI is refused with NO_MATCHING_ABIS by the
+     * installer (which reads {@code lib/<abi>/}), not installed without its libraries.
+     */
+    private static List<String> filterAbiSplits(List<String> paths, Device device) {
+        String best = null;
+        for (String abi : device.abis) {
+            for (String path : paths) {
+                if (abi.equals(abiOfEntry(path))) {
+                    best = abi;
+                    break;
+                }
+            }
+            if (best != null) break;
+        }
+        if (best == null) return paths;
+        List<String> kept = new ArrayList<>();
+        for (String path : paths) {
+            String abi = abiOfEntry(path);
+            if (abi != null && !abi.equals(best)) continue;
+            kept.add(path);
+        }
+        return kept;
     }
 
     /**
