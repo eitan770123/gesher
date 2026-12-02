@@ -967,9 +967,88 @@ final class Installer {
                     splits.add(target);
                 }
             }
+            preferArm64ForDiscount(zip, directory, splits, base, dexMetadata, buffer);
         }
         if (base == null) throw new IOException("No base APK in " + archive);
         return base;
+    }
+
+    /**
+     * Temporary workaround for Discount Bank (com.ideomobile.discount), pending the
+     * import of upstream fix #777 ("code encrypted in place on x86_64"): that app's
+     * x86_64 native code crashes with a SIGSEGV at startup, while its arm64-v8a code
+     * runs through the translator. The selection above keeps the device's best ABI,
+     * x86_64, so for this package only the staged x86_64 ABI splits are replaced by
+     * the arm64-v8a ones the archive also holds. Nothing changes when the archive has
+     * no arm64-v8a split: an app is never left without the ABI split it had.
+     * TODO: remove when upstream #777 is imported.
+     */
+    private static void preferArm64ForDiscount(java.util.zip.ZipFile zip, File directory,
+            List<File> splits, File base, Map<String, java.util.zip.ZipEntry> dexMetadata,
+            byte[] buffer) throws IOException {
+        if (base == null) return;
+        String pkg;
+        try {
+            pkg = ApkPackage.parse(base.getAbsolutePath()).packageName;
+        } catch (Exception badBase) {
+            return; // The installer's own parse below reports a bad base APK.
+        }
+        if (!"com.ideomobile.discount".equals(pkg)) return;
+        List<File> x86Splits = new ArrayList<>();
+        for (File split : splits) {
+            if ("x86_64".equals(abiToken(ApkPackage.splitName(split)))) x86Splits.add(split);
+        }
+        if (x86Splits.isEmpty()) return;
+        List<java.util.zip.ZipEntry> arm64 = new ArrayList<>();
+        java.util.Enumeration<? extends java.util.zip.ZipEntry> entries = zip.entries();
+        while (entries.hasMoreElements()) {
+            java.util.zip.ZipEntry entry = entries.nextElement();
+            if (!entry.isDirectory() && "arm64-v8a".equals(abiToken(entry.getName()))) arm64.add(entry);
+        }
+        if (arm64.isEmpty()) return;
+        int staged = 0;
+        for (java.util.zip.ZipEntry entry : arm64) {
+            File temp = new File(directory, "discount-arm64-" + staged++ + ".apk");
+            unzip(zip, entry, temp, buffer);
+            String split = ApkPackage.splitName(temp);
+            String name = InstalledSplitSet.apkName(split);
+            File target = new File(directory, name);
+            if (target.exists()) {
+                temp.delete();
+                continue;
+            }
+            Files.move(temp.toPath(), target.toPath());
+            String path = entry.getName();
+            java.util.zip.ZipEntry dm = dexMetadata.get(path.substring(0, path.length() - 4));
+            if (dm != null) {
+                unzip(zip, dm, new File(directory, InstallSessionMetadata.dexName(name)), buffer);
+            }
+            splits.add(target);
+        }
+        for (File split : x86Splits) {
+            splits.remove(split);
+            Files.deleteIfExists(split.toPath());
+        }
+    }
+
+    /**
+     * The ABI a config split names, from its manifest split name ({@code config.<abi>})
+     * or its archive entry name ({@code split_config.<abi>.apk}), in
+     * {@link NativeLibs#SUPPORTED} spelling, or null when it names no ABI.
+     */
+    private static String abiToken(String name) {
+        if (name == null) return null;
+        String leaf = name.substring(name.lastIndexOf('/') + 1);
+        if (leaf.endsWith(".apk")) leaf = leaf.substring(0, leaf.length() - ".apk".length());
+        int at = leaf.indexOf("config.");
+        if (at < 0) return null;
+        String token = leaf.substring(at + "config.".length());
+        if (token.isEmpty() || token.contains(".")) return null;
+        String abi = token.replace('_', '-');
+        for (String supported : NativeLibs.SUPPORTED) {
+            if (supported.replace('_', '-').equals(abi)) return supported;
+        }
+        return null;
     }
 
     private static void unzip(java.util.zip.ZipFile zip, java.util.zip.ZipEntry entry, File out,
