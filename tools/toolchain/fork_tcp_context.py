@@ -16,6 +16,13 @@ from receipt_identity import exact_run
 
 CANONICAL = 'gesher-runtime/gesher'
 CANONICAL_ID = '1426153186'
+# Standalone private copy, explicitly approved by the owner (2026-12-03):
+# eitan770123/gesher is not a fork of the canonical repository and the
+# canonical upstream is unreachable (404), so CI runs only from this copy.
+# This accepts only this exact repository id/name, without weakening the
+# fork requirement for any other repository. CANONICAL is unchanged.
+STANDALONE_REPOSITORY = 'eitan770123/gesher'
+STANDALONE_REPOSITORY_ID = '1475901050'
 WORKFLOW = 'ci'
 WORKFLOW_PATH = '.github/workflows/ci.yml'
 SCHEMA = 'gesher-tcp-fork-context-v1'
@@ -78,13 +85,23 @@ def check_descriptor(value):
 def validate(env, event, repository, run, checkout, job):
     value = envelope(env, checkout, job)
     context = value['context']
+    standalone = (context['GITHUB_REPOSITORY'] == STANDALONE_REPOSITORY and
+                  context['GITHUB_REPOSITORY_ID'] == STANDALONE_REPOSITORY_ID)
     for record in (event['repository'], repository):
-        require(type(record.get('id')) is int and str(record['id']) == context['GITHUB_REPOSITORY_ID'] and
-                record.get('full_name') == context['GITHUB_REPOSITORY'] and record.get('fork') is True,
-                'Fork TCP event/API repository differs')
-    source = repository.get('source', {})
-    require(type(source.get('id')) is int and str(source['id']) == CANONICAL_ID and
-            source.get('full_name') == CANONICAL, 'Fork TCP repository has a different upstream')
+        if standalone:
+            require(type(record.get('id')) is int and str(record['id']) == context['GITHUB_REPOSITORY_ID'] and
+                    record.get('full_name') == context['GITHUB_REPOSITORY'],
+                    'Fork TCP event/API repository differs')
+        else:
+            require(type(record.get('id')) is int and str(record['id']) == context['GITHUB_REPOSITORY_ID'] and
+                    record.get('full_name') == context['GITHUB_REPOSITORY'] and record.get('fork') is True,
+                    'Fork TCP event/API repository differs')
+    if not standalone:
+        # No upstream fork exists for the standalone copy (canonical is
+        # unreachable), so there is no fork source to authenticate.
+        source = repository.get('source', {})
+        require(type(source.get('id')) is int and str(source['id']) == CANONICAL_ID and
+                source.get('full_name') == CANONICAL, 'Fork TCP repository has a different upstream')
     require(exact_run(run, context['GITHUB_RUN_ID'], context['GITHUB_RUN_ATTEMPT'], context['GITHUB_SHA'],
                       context['GITHUB_REPOSITORY_ID'], context['GITHUB_REPOSITORY_ID'],
                       context['GITHUB_REPOSITORY'], WORKFLOW), 'Fork TCP API run identity differs')
