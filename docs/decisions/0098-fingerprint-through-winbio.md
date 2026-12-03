@@ -3,6 +3,14 @@
 Status: proposed. Implemented on `feat/winbio-fingerprint`; the scope question at the end
 (question 1 of #339) is for the maintainer.
 
+Correction: the first implementation reported the sensor as `BIOMETRIC_STRONG` (AuthService's
+`FINGERPRINT_STRENGTH`) and confirmed keystore-bound requests, against this record's
+"One sensor, Class 2" and "Never a key". The fix lowers the strength to `BIOMETRIC_WEAK`
+and refuses `operationId` requests with `HW_UNAVAILABLE`, so the code answers what this
+record decided; `getLastAuthenticationTime` now records real confirmations (phase 3's
+bookkeeping). `docs/system-features.md` already said Class 2, never Class 3 — it was the
+code that disagreed, not the docs.
+
 ## Context
 
 ADR 0091 keeps Windows Hello's `UserConsentVerifier` to `DEVICE_CREDENTIAL`: its result
