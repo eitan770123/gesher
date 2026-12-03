@@ -268,6 +268,10 @@ public final class AuthServiceContracts {
         check(r.calls.isEmpty(), "a backend result is posted, not delivered on Windows' thread");
         host.drain();
         check(r.calls.equals(List.of("succeeded(1)")), "Verified: onAuthenticationSucceeded(DEVICE_CREDENTIAL)");
+        check(service.getLastAuthenticationTime(0, CRED) > 0,
+                "getLastAuthenticationTime: the credential confirmation is recorded");
+        check(service.getLastAuthenticationTime(0, WEAK) == -1L,
+                "getLastAuthenticationTime: no fingerprint confirmation yet");
         check(r.unlinks == 1, "the finished session unlinks from the client");
         backend.complete(0, WindowsHelloBackend.VERIFIED);
         host.drain();
@@ -547,20 +551,21 @@ public final class AuthServiceContracts {
     static void fingerprint() throws Exception {
         freshReader(false, WindowsFingerprintBackend.AVAILABLE);
         check(service.canAuthenticate("p", 0, WEAK) == 0, "reader, enrolled: BIOMETRIC_WEAK is SUCCESS");
-        check(service.canAuthenticate("p", 0, STRONG) == 0,
-                "reader is Class 3: BIOMETRIC_STRONG is SUCCESS");
+        check(service.canAuthenticate("p", 0, STRONG) == 12,
+                "reader is Class 2: BIOMETRIC_STRONG is NO_HARDWARE (12)");
         check(service.canAuthenticate("p", 0, WEAK | CRED) == 0, "WEAK|CREDENTIAL, unsecured: SUCCESS through the reader");
-        check(service.canAuthenticate("p", 0, STRONG | CRED) == 0, "STRONG|CREDENTIAL, unsecured: SUCCESS through the reader");
+        check(service.canAuthenticate("p", 0, STRONG | CRED) == 11,
+                "STRONG|CREDENTIAL, unsecured: NONE_ENROLLED (11) — the reader is too weak, no credential enrolled");
         check(service.hasEnrolledBiometrics(0, "p"), "hasEnrolledBiometrics: the reader has the user's finger");
         check("res:fingerprint_app_setting_name".equals(String.valueOf(service.getButtonLabel(0, "p", WEAK))),
                 "Strings: WEAK label is the fingerprint's");
         check("res:fingerprint_or_screen_lock_dialog_default_subtitle".equals(
                 String.valueOf(service.getPromptMessage(0, "p", WEAK | CRED))),
                 "Strings: WEAK|CREDENTIAL message is fingerprint-or-screen-lock");
-        check("res:fingerprint_app_setting_name".equals(String.valueOf(service.getButtonLabel(0, "p", STRONG))),
-                "Strings: STRONG label is the fingerprint's");
-        check("res:fingerprint_or_screen_lock_app_setting_name".equals(String.valueOf(service.getSettingName(0, "p", STRONG | CRED))),
-                "Strings: STRONG|CREDENTIAL uses fingerprint-or-screen-lock");
+        check(service.getButtonLabel(0, "p", STRONG) == null,
+                "Strings: STRONG label is null — the reader is too weak for the request");
+        check("res:screen_lock_app_setting_name".equals(String.valueOf(service.getSettingName(0, "p", STRONG | CRED))),
+                "Strings: STRONG|CREDENTIAL falls back to the lock screen name");
 
         freshReader(false, WindowsFingerprintBackend.NOT_ENROLLED);
         check(service.canAuthenticate("p", 0, WEAK) == 11, "reader, nothing enrolled: NONE_ENROLLED (11)");
@@ -600,6 +605,12 @@ public final class AuthServiceContracts {
         host.drain();
         check(r.calls.equals(List.of("failed", "failed", "succeeded(2)")),
                 "a match: onAuthenticationSucceeded(AUTHENTICATION_RESULT_TYPE_BIOMETRIC)");
+        check(service.getLastAuthenticationTime(0, WEAK) > 0,
+                "getLastAuthenticationTime: the fingerprint match is recorded");
+        check(service.getLastAuthenticationTime(0, CRED) == -1L,
+                "getLastAuthenticationTime: no credential confirmation yet");
+        check(service.getLastAuthenticationTime(0, STRONG) == -1L,
+                "getLastAuthenticationTime: no Strong authentication exists");
         check(r.unlinks == 1, "the finished fingerprint session unlinks from the client");
         reader.complete(0, WindowsFingerprintBackend.VERIFIED);
         reader.fail(0);
@@ -697,12 +708,13 @@ public final class AuthServiceContracts {
         r = new Receiver("k");
         service.authenticate(new Token(), 77L, 0, r, "com.example.bank", prompt(STRONG));
         host.drain();
-        check(reader.requests.size() == 1,
-                "a keystore operation (operationId) starts the fingerprint prompt");
-        reader.complete(0, WindowsFingerprintBackend.VERIFIED);
+        check(reader.requests.isEmpty() && r.calls.equals(List.of("error(2,12,0)")),
+                "a keystore operation asking STRONG: insufficient strength, no prompt");
+        r = new Receiver("k2");
+        service.authenticate(new Token(), 77L, 0, r, "com.example.bank", prompt(WEAK));
         host.drain();
-        check(r.calls.equals(List.of("succeeded(2)")),
-                "a keystore operation succeeds with BIOMETRIC on fingerprint match");
+        check(reader.requests.isEmpty() && r.calls.equals(List.of("error(2,1,0)")),
+                "a keystore operation asking WEAK: never confirmed by the reader (HW_UNAVAILABLE)");
     }
 
     public static void main(String[] args) throws Exception {
