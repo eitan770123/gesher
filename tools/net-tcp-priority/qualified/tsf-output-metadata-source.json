@@ -3,8 +3,8 @@
     "tools/windows4/TsfOutputMetadataChecks.cs": "d1e37f5f6dd8df17e562fba08785a8cad1d78dcc81a9775db4432d76579d3b00"
   },
   "after_sha256": {
-    "tools/windows4/TsfJobSupervisor.cs": "15dd6752990656078caf08aa20f45dbce3fca734847cbe5948f27871cc05f20e",
-    "tools/windows4/test-tsf-job-supervisor.ps1": "2a87580b1c5cb7af735c9536807798854f439e0601bf648f1d59b580c07bdf05"
+    "tools/windows4/TsfJobSupervisor.cs": "d3559ea913045bf46994ae1d605068be697ba205647ee5cc0b3df0512ad625a7",
+    "tools/windows4/test-tsf-job-supervisor.ps1": "fdb7b160d2aa4135e5f92e883f3e96487967febb4cc9df595cf6a2227e6b0dad"
   },
   "baseline": "3b2eaca95b5ddd9cee3c3db4e430460e512eb355",
   "baseline_policy_sha256": "8ea68df5b79b1ba3a9f0feeb49a9a96d3201264a0275f8b2b49d7b83c570ead0",
@@ -13,7 +13,7 @@
     "tools/windows4/test-tsf-job-supervisor.ps1": "f73d32025218e9d962597d29107b10d5b9cf337ed85cdc1ad1a14d5a4903381e"
   },
   "feature_head": "8d955bd7b6ec85b84fa31f7df685197ddb963276",
-  "patch_sha256": "e3768c81c5a196eb83c04718664ecbf9a148fa721641b0d2d1fd059a4e210e72",
+  "patch_sha256": "d4be90f6048a6c7b3d350fb9d542fcdb5971052fc59e7968c6d80af48da98806",
   "paths": [
     "tools/windows4/TsfJobSupervisor.cs",
     "tools/windows4/test-tsf-job-supervisor.ps1"
