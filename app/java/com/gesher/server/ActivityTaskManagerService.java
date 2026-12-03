@@ -574,6 +574,11 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
     private final Map<IBinder, Object> mAccountChoosers = new HashMap<>();
     private AccountManagerService mAccounts;
     private AccountChooser.Dialog mAccountDialog; // server-local synthetic fixture injection
+    /** Confirm-credential prompts in flight, by their source token (ADR 0091 phase 2). */
+    private final Map<Object, Object> mConfirmCredentials = new HashMap<>();
+    /** The shared Windows Hello backend (Services): null without its natives. */
+    private WindowsHelloBackend mDeviceCredentialBackend;
+    private ConfirmDeviceCredential.Dialog mConfirmCredentialDialog; // server-local synthetic fixture injection
     private final Map<Object, DocumentSession> mDocumentPickers = new HashMap<>();
     private DocumentPicker.Backend mDocumentDialog = DocumentPicker.WINDOWS;
     private volatile PrintManagerService mPrint;
@@ -983,6 +988,9 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
 
     void setAccountManager(AccountManagerService accounts) { mAccounts = accounts; }
 
+    /** The backend the confirm-credential prompt verifies with (Services, the shared one). */
+    void setDeviceCredentialBackend(WindowsHelloBackend backend) { mDeviceCredentialBackend = backend; }
+
     private DesktopUsageStatsService mUsageStats;
 
     void setUsageStats(DesktopUsageStatsService usageStats) { mUsageStats = usageStats; }
@@ -1004,6 +1012,94 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
             ActivityRecord root = rootOf(record.taskId);
             mUsageStats.transition(record.token, record.info.packageName, record.info.name,
                     root == null ? record.info.packageName : root.info.packageName, state);
+        }
+    }
+
+    /**
+     * The confirm-credential activity (ADR 0091 phase 2): the intent KeyguardManager
+     * returns once the device is secure has no Settings APK to resolve to, so the server
+     * answers it itself, as it does the account chooser. A Windows Hello confirmation is
+     * RESULT_OK; anything else is RESULT_CANCELED. No backend, no secure device, or a
+     * user that is not the caller's ends canceled, never with a crash: the intent only
+     * exists because the device is secure, so a forged one is answered, not resolved.
+     */
+    private int confirmDeviceCredential(IApplicationThread caller, String callingPackage,
+            Intent intent, IBinder token, String resultWho, int requestCode) {
+        mAm.callers().requirePackage(callingPackage);
+        final ActivityRecord source;
+        final ProcessRecord process;
+        final ApkPackage code;
+        final Object reservation = new Object();
+        final boolean wantsResult = requestCode >= 0 && token != null;
+        synchronized (this) {
+            source = token != null ? forToken(token) : null;
+            process = source != null ? source.app : callerProcess(Binder.getCallingPid());
+            if (process == null || process.thread == null || process.exiting
+                    || !mProcesses.contains(process) || caller == null
+                    || !caller.asBinder().equals(process.thread.asBinder())
+                    || !process.packageName.equals(callingPackage)
+                    || (source != null && (source.finishing || source.state == State.DESTROYED
+                            || !mActivities.contains(source) || source.app != process
+                            || !source.info.packageName.equals(callingPackage)))
+                    || (token != null && source == null)
+                    || mConfirmCredentials.size() >= 16) {
+                throw new SecurityException(
+                        "Confirm credential must come from its own live activity");
+            }
+            code = mPm.get(callingPackage);
+            if (code == null) throw new SecurityException("Unknown confirm credential package");
+            mConfirmCredentials.put(reservation, reservation);
+            updateIdle();
+        }
+        final int callingUser = UserHandle.getCallingUserId();
+        ConfirmDeviceCredential.Lifetime lifetime = new ConfirmDeviceCredential.Lifetime() {
+            private boolean valid() {
+                synchronized (ActivityTaskManagerService.this) {
+                    return mConfirmCredentials.containsKey(reservation) && process != null
+                            && !process.exiting && mProcesses.contains(process)
+                            && mPm.get(callingPackage) == code
+                            && (source == null || (!source.finishing
+                                    && source.state != State.DESTROYED
+                                    && mActivities.contains(source) && source.app == process));
+                }
+            }
+            @Override public boolean active() {
+                synchronized (ActivityTaskManagerService.this) { return valid(); }
+            }
+        };
+        ConfirmDeviceCredential.Result result = resultCode -> {
+            boolean deliver;
+            synchronized (ActivityTaskManagerService.this) {
+                deliver = wantsResult && lifetime.active();
+                mConfirmCredentials.remove(reservation);
+                updateIdle();
+                ActivityTaskManagerService.this.notifyAll();
+            }
+            if (deliver) {
+                deliverResult(source, resultWho, requestCode, resultCode, null, process);
+            }
+        };
+        try {
+            int userId = ConfirmDeviceCredential.userIdOf(intent, callingUser);
+            if (userId != callingUser || mDeviceCredentialBackend == null) {
+                // Another user's credential, or no backend to confirm with: fail closed.
+                result.finish(android.app.Activity.RESULT_CANCELED);
+                return ActivityManager.START_SUCCESS;
+            }
+            ConfirmDeviceCredential.Request request = ConfirmDeviceCredential.requestOf(intent,
+                    Binder.getCallingUid(), Binder.getCallingPid(), callingPackage);
+            ConfirmDeviceCredential.Dialog dialog = mConfirmCredentialDialog != null
+                    ? mConfirmCredentialDialog
+                    : ConfirmDeviceCredential.dialog(mDeviceCredentialBackend);
+            new ConfirmDeviceCredential(request, lifetime, dialog, result).start();
+            return ActivityManager.START_SUCCESS;
+        } catch (RuntimeException | Error e) {
+            synchronized (this) {
+                mConfirmCredentials.remove(reservation);
+                updateIdle();
+                notifyAll();
+            }
+            throw e;
         }
     }
 
@@ -3087,6 +3183,10 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
         }
         if (AccountChooser.handles(intent)) {
             return chooseAccount(caller, callingPackage, intent, resultToToken, resultWho, requestCode);
+        }
+        if (ConfirmDeviceCredential.handles(intent)) {
+            return confirmDeviceCredential(caller, callingPackage, intent, resultToToken,
+                    resultWho, requestCode);
         }
         if (IntentChooser.handles(intent)) {
             return chooseIntent(intent, verifiedCaller, originalProcess, internalCreator,

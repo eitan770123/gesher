@@ -93,8 +93,10 @@ public final class AuthService extends IAuthService.Default {
     private static final int CREDENTIAL_NOT_ENROLLED = 9;
     private static final int MANDATORY_BIOMETRIC_UNAVAILABLE_ERROR = 13;
 
-    /** The fingerprint reader's strength: Class 3 (BIOMETRIC_STRONG) so banking apps accept it. */
-    static final int FINGERPRINT_STRENGTH = Authenticators.BIOMETRIC_STRONG;
+    /** The fingerprint reader's strength: Class 2 (BIOMETRIC_WEAK, ADR 0098). It binds no
+     * key, so it is never Class 3: a request that needs STRONG finds it insufficient, and a
+     * keystore-bound request is never confirmed (see start()). */
+    static final int FINGERPRINT_STRENGTH = Authenticators.BIOMETRIC_WEAK;
     /** AOSP's fingerprint timed lockout (LockoutFrameworkImpl): 30 s after it is hit. */
     static final long LOCKOUT_MS = 30_000;
 
@@ -105,6 +107,9 @@ public final class AuthService extends IAuthService.Default {
     private long mNextRequestId = 1;  // guarded by mLock
     private Session mSession;         // guarded by mLock: the prompt being shown
     private long mLockoutUntil;       // guarded by mLock: System.nanoTime() / 1e6, 0 = none
+    /** When the user last confirmed, by kind (now(), 0 = never). Guarded by mLock. */
+    private long mLastFingerprintAuthentication;
+    private long mLastCredentialAuthentication;
 
     public AuthService(Host host, WindowsHelloBackend backend) {
         this(host, backend, null);
@@ -214,9 +219,23 @@ public final class AuthService extends IAuthService.Default {
     @Override
     public long getLastAuthenticationTime(int userId, int authenticators) {
         checkUser(userId);
-        // No gatekeeper secure user id and no keystore auth tokens (ADR 0091 phase 3):
-        // BiometricService's answer for a user without one.
-        return BiometricManager.BIOMETRIC_NO_AUTHENTICATION;
+        // The time of the last confirmation of this kind, or no authentication: the
+        // confirmation itself is real (a fingerprint match, a Windows Hello confirmation),
+        // and this answers only when it happened. It releases no key: auth-bound keys stay
+        // refused until phase 3 wraps them (ADR 0091), and operationId requests are never
+        // confirmed here. A STRONG request has no sensor to have confirmed it.
+        int biometric = authenticators & Authenticators.BIOMETRIC_MIN_STRENGTH;
+        boolean credential = (authenticators & Authenticators.DEVICE_CREDENTIAL) != 0;
+        long last = 0;
+        synchronized (mLock) {
+            if (biometric == Authenticators.BIOMETRIC_WEAK && mLastFingerprintAuthentication != 0) {
+                last = Math.max(last, mLastFingerprintAuthentication);
+            }
+            if (credential && mLastCredentialAuthentication != 0) {
+                last = Math.max(last, mLastCredentialAuthentication);
+            }
+        }
+        return last == 0 ? BiometricManager.BIOMETRIC_NO_AUTHENTICATION : last;
     }
 
     @Override
@@ -372,6 +391,13 @@ public final class AuthService extends IAuthService.Default {
             error(session, status[0], toBiometricConstant(status[1]));
             return;
         }
+        if (session.operationId != 0) {
+            // Never a key (ADR 0098): no auth token exists to bind this operation to, so a
+            // keystore-bound request is never confirmed, by either prompt. The current prompt,
+            // if any, keeps running, as for a pre-authentication failure.
+            error(session, status[0], BiometricConstants.BIOMETRIC_ERROR_HW_UNAVAILABLE);
+            return;
+        }
         Session previous;
         synchronized (mLock) {
             previous = mSession;
@@ -477,7 +503,10 @@ public final class AuthService extends IAuthService.Default {
                 && session.fingerprintRequest.credentialAllowed;
         synchronized (mLock) {
             if (mSession != session || !session.fingerprint) return;  // ended or switched
-            if (result == WindowsFingerprintBackend.VERIFIED) mLockoutUntil = 0;
+            if (result == WindowsFingerprintBackend.VERIFIED) {
+                mLockoutUntil = 0;
+                mLastFingerprintAuthentication = now();
+            }
             if (result == WindowsFingerprintBackend.LOCKOUT) {
                 long until = now() + LOCKOUT_MS;
                 mLockoutUntil = until == 0 ? 1 : until;
@@ -566,6 +595,9 @@ public final class AuthService extends IAuthService.Default {
         }
         session.unlink();
         if (result == WindowsHelloBackend.VERIFIED) {
+            synchronized (mLock) {
+                mLastCredentialAuthentication = now();
+            }
             try {
                 session.receiver.onAuthenticationSucceeded(
                         BiometricPrompt.AUTHENTICATION_RESULT_TYPE_DEVICE_CREDENTIAL);

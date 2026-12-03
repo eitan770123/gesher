@@ -1,10 +1,11 @@
 # 0091: Biometric and device-credential authentication over Windows Hello (auth track)
 
-Status: proposed. Phase 1 (below) is implemented, and phase 2's device-secure half
-is implemented (TrustService.isDeviceSecure and IWindowManager.isKeyguardSecure from
-WindowsHelloBackend availability, FEATURE_SECURE_LOCK_SCREEN with it, one shared
-backend in Services); the ACTION_CONFIRM_DEVICE_CREDENTIAL activity and phase 3
-still wait for the scope questions at the end to be answered by maintainers.
+Status: proposed. Phase 1 (below) is implemented, and phase 2 is implemented:
+TrustService.isDeviceSecure and IWindowManager.isKeyguardSecure from WindowsHelloBackend
+availability, FEATURE_SECURE_LOCK_SCREEN with it, one shared backend in Services, and the
+ACTION_CONFIRM_DEVICE_CREDENTIAL activity (ConfirmDeviceCredential, server-owned like the
+account chooser: a Windows Hello confirmation is RESULT_OK, anything else RESULT_CANCELED).
+Phase 3 still waits for the scope questions at the end to be answered by maintainers.
 
 ## Context
 
@@ -252,10 +253,11 @@ authoring environment):
    `isDeviceSecure` and `IWindowManager.isKeyguardSecure` from the backend's availability
    (open question 3, answered: "Windows Hello is configured for the user");
    `FEATURE_SECURE_LOCK_SCREEN` with it — all implemented (DeviceCredential, one shared
-   backend in Services). Still open from this phase: an
-   `ACTION_CONFIRM_DEVICE_CREDENTIAL` activity that runs the same verification and
-   returns `RESULT_OK`/`RESULT_CANCELED`; cancel with `USER_CANCELED` when the owner
-   leaves the foreground; Windows' foreground-window rules.
+   backend in Services), and the `ACTION_CONFIRM_DEVICE_CREDENTIAL` activity is implemented
+   too (ConfirmDeviceCredential in ActivityTaskManagerService, the same verification,
+   `RESULT_OK`/`RESULT_CANCELED`; cancel with `USER_CANCELED` when the owner leaves the
+   foreground). Windows' foreground-window rules still apply: the prompt is owned by the
+   requesting app's foreground window, as the fingerprint prompt is.
 3. Keystore: a real key-bound path (route b) — keys wrapped by a Windows Hello /
    TPM-protected key (KeyCredentialManager or the Passport KSP), auth tokens recorded
    on confirmation, `setUserAuthenticationRequired` enforced, `getLastAuthenticationTime`
