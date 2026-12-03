@@ -125,6 +125,7 @@ public final class Services {
         // whole system server, so trust, the window manager and auth read the same
         // availability answer and cannot disagree about whether the device is secure.
         WindowsHelloBackend hello = WindowsHello.create();
+        atm.setDeviceCredentialBackend(hello);
         WindowManagerService wm = new WindowManagerService(hello);
         services.put(Context.WINDOW_SERVICE,
                 StandIn.of(IWindowManager.class, wm).asBinder());

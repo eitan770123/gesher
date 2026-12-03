@@ -35,6 +35,9 @@ final class WindowsFingerprint implements WindowsFingerprintBackend {
             nativeAvailability(new int[1]);
             return new WindowsFingerprint();
         } catch (UnsatisfiedLinkError unavailable) {
+            // The next log check can tell whether the sensor exists at all: without this,
+            // a missing reader and missing natives look identical (both answer NO_HARDWARE).
+            SystemServer.log("fingerprint unavailable: " + unavailable.getMessage());
             return null;
         }
     }
