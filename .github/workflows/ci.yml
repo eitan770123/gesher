@@ -308,6 +308,20 @@ jobs:
         run: |
           & .\hello-windows.exe
           if ($LASTEXITCODE -ne 0) { throw 'Windows Hello verifier contracts failed' }
+      - name: Build actual Windows TPM keywrap contracts (ADR 0099)
+        if: ${{ !cancelled() }}
+        shell: cmd
+        run: cl /nologo /std:c++17 /EHsc /W4 /WX /D_WIN32_WINNT=0x0A00 /Icompat\devices tests\biometrics\keywrap_windows_test.cc compat\devices\keywrap_win.cc /Fe:keywrap-windows.exe
+      - name: Windows TPM keywrap availability and round-trip without UI
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          & .\keywrap-windows.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Windows keywrap contracts failed' }
+      - name: Keystore GKS2 wrap contracts on Windows' JVM (ADR 0099)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: python tools/test_key_wrap_contracts.py --java-home "$JAVA_HOME"
       - name: Exact native reader ownership and handle reuse controls
         if: ${{ !cancelled() }}
         shell: pwsh
