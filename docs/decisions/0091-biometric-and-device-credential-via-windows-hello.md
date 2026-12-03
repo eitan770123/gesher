@@ -1,7 +1,10 @@
 # 0091: Biometric and device-credential authentication over Windows Hello (auth track)
 
-Status: proposed. Phase 1 (below) is implemented; the phases after it wait for the
-scope questions at the end to be answered by maintainers.
+Status: proposed. Phase 1 (below) is implemented, and phase 2's device-secure half
+is implemented (TrustService.isDeviceSecure and IWindowManager.isKeyguardSecure from
+WindowsHelloBackend availability, FEATURE_SECURE_LOCK_SCREEN with it, one shared
+backend in Services); the ACTION_CONFIRM_DEVICE_CREDENTIAL activity and phase 3
+still wait for the scope questions at the end to be answered by maintainers.
 
 ## Context
 
@@ -247,7 +250,9 @@ authoring environment):
    "null manager / NPE" → AOSP's unavailable results.
 2. Native `WindowsHelloBackend` (UserConsentVerifier, spec linked above); TrustService
    `isDeviceSecure` and `IWindowManager.isKeyguardSecure` from the backend's availability
-   (open question 3); `FEATURE_SECURE_LOCK_SCREEN` with it; an
+   (open question 3, answered: "Windows Hello is configured for the user");
+   `FEATURE_SECURE_LOCK_SCREEN` with it — all implemented (DeviceCredential, one shared
+   backend in Services). Still open from this phase: an
    `ACTION_CONFIRM_DEVICE_CREDENTIAL` activity that runs the same verification and
    returns `RESULT_OK`/`RESULT_CANCELED`; cancel with `USER_CANCELED` when the owner
    leaves the foreground; Windows' foreground-window rules.
@@ -267,6 +272,10 @@ authoring environment):
 3. `isDeviceSecure` semantics: "Windows Hello is configured for the user" (verifiable,
    but under-reports password-only accounts) or "the account has any sign-in
    credential" (needs a second verifier, e.g. CredUI + LogonUser, for the confirm flow)?
+   Answered by the phase 2 device-secure change: "Windows Hello is configured for the
+   user". A password-only account reports not secure, truthfully, because Gesher cannot
+   verify that credential in the confirm flow; a second verifier would be needed to
+   claim more.
 4. Keystore enforcement: should phase 3 wrap the existing software keystore with a
    Hello/TPM key, or should auth-bound key generation fail until it exists
    (`InvalidAlgorithmParameterException`/`UserNotAuthenticatedException` as a device
