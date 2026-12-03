@@ -24,6 +24,29 @@ public final class WindowManagerService extends IWindowManager.Default {
     private static final java.util.Map<String, String> sWindowModes =
             new java.util.concurrent.ConcurrentHashMap<>();
 
+    /** The device-credential backend, or null without its natives (host tests, old builds). */
+    private final WindowsHelloBackend mBackend;
+
+    /** Without a backend the device is not secure, as before (host tests, old builds). */
+    public WindowManagerService() {
+        this(null);
+    }
+
+    public WindowManagerService(WindowsHelloBackend backend) {
+        mBackend = backend;
+    }
+
+    /**
+     * KeyguardManager.isKeyguardSecure: the same answer as TrustService's isDeviceSecure
+     * (ADR 0091 phase 2) — there is a secure lock screen exactly when the signed-in
+     * Windows user can confirm a credential through Windows Hello. There is no keyguard
+     * UI to be locked behind, so nothing here reports the device locked.
+     */
+    @Override
+    public boolean isKeyguardSecure(int userId) {
+        return DeviceCredential.isSecure(mBackend);
+    }
+
     /**
      * The window mode of the package's processes started from now on (what the launcher
      * asked: {@code window}, {@code hidden} or {@code headless};
