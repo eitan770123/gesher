@@ -7,9 +7,9 @@ $assignment=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.Ass
 if($assignment.Count -ne 1){throw 'Helper pin map is missing/ambiguous'}
 $actual=$assignment[0].Right.Expression.SafeGetValue()
 $reviewed=@{
- 'tools/windows4/TsfJobSupervisor.cs'='6e1d2673011603de136abbd1a9e7e773b3708bea'
+ 'tools/windows4/TsfJobSupervisor.cs'='54b432015f626f249af3c28cc7cef6073788826e'
  'tools/windows4/TsfJobWorker.cs'='e4392ea9ee4e8faf6d2f4b28424f8e05fe692ce1'
- 'tools/windows4/test-tsf-job-supervisor.ps1'='6e97087bfa9473d3d28727c1447a5434f545aec4'
+ 'tools/windows4/test-tsf-job-supervisor.ps1'='5ddd324cd8655ac48e25bdcb6672d404c9e6ac37'
  'tools/windows4/TsfOutputMetadataChecks.cs'='5797032560aa535f84de5c35852b5defd4cf84a5'
  'tools/net-tcp-priority/qualified/TsfJobSupervisor.cs'='625be4d5906bb48dd02d6103382fd2e85ac88738'
  'tools/native3-locks/artifact/download-verified-artifact.py'='cd5cc415e53102c664edac22b1604df639c8804b'
