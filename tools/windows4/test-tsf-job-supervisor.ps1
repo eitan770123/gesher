@@ -20,7 +20,10 @@ try {
   $raceChild.StandardInput.WriteLine()
   $raceChild.StandardInput.Close()
   if (-not $raceChild.WaitForExit(5000) -or $raceChild.ExitCode -ne 0) { throw 'Parent-query control child did not exit normally' }
-  if ([TsfJobSupervisor]::TestToolhelpContains($racePid)) { throw 'Exited retained child still present in Toolhelp snapshot' }
+  # The kernel removes a terminated process from the Toolhelp snapshot
+  # asynchronously; on a loaded runner the entry can outlive WaitForExit by
+  # a moment. Wait up to 5s for the absence, then fail exactly as before.
+  if (-not [TsfJobSupervisor]::WaitToolhelpAbsent($racePid, 5000)) { throw 'Exited retained child still present in Toolhelp snapshot' }
   if ([TsfJobSupervisor]::TestRetainedParent($raceHandle, $racePid) -ne [uint32]$PID) { throw 'Retained exited child parent mismatch' }
   if (-not [TsfJobSupervisor]::TestDeniedParent($raceHandle, $racePid)) { throw 'Parent query accepted a denied handle' }
   $rejected = $false
