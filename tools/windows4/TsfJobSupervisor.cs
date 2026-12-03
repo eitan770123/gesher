@@ -177,6 +177,18 @@ public static class TsfJobSupervisor {
       return false;
     } finally { Check(CloseHandle(snapshot),"Close process snapshot"); }
   }
+
+  // A terminated process can linger briefly in the Toolhelp snapshot after
+  // its handle is signaled: the kernel removes the entry asynchronously,
+  // and the lag grows on a loaded runner. Poll for absence instead of
+  // failing a single stale snapshot; the assertion is unchanged (the PID
+  // must be gone), only the kernel gets a bounded grace period.
+  public static bool WaitToolhelpAbsent(uint pid,int milliseconds) {
+    if(Environment.GetEnvironmentVariable("GITHUB_ACTIONS")!="true") throw new InvalidOperationException("CI only");
+    var end=DateTime.UtcNow.AddMilliseconds(milliseconds);
+    do { if(!TestToolhelpContains(pid)) return true; Thread.Sleep(50); } while(DateTime.UtcNow<end);
+    return !TestToolhelpContains(pid);
+  }
   public static bool TestParentConsole() {
     if(Environment.GetEnvironmentVariable("GITHUB_ACTIONS")!="true") throw new InvalidOperationException("CI only");
     uint[] processes=new uint[256]; uint count=GetConsoleProcessList(processes,(uint)processes.Length);
@@ -249,7 +261,7 @@ public static class TsfJobSupervisor {
       bool member; Check(IsProcessInJob(p.Handle,job,out member),"Job identity membership"); p.Member=member;
       if(raceProtocol!=null && pid==r.DescendantPid) {
         File.WriteAllText(Path.Combine(raceProtocol,"race-go"),"go");
-        if(WaitForSingleObject(p.Handle,5000)!=WAIT_OBJECT_0 || TestToolhelpContains(pid)) throw new IOException("Census exit race barrier failed");
+        if(WaitForSingleObject(p.Handle,5000)!=WAIT_OBJECT_0 || !WaitToolhelpAbsent(pid,2000)) throw new IOException("Census exit race barrier failed");
         Console.WriteLine("TSF_CENSUS_RACE pid="+pid+" live_capture=yes exited=yes toolhelp=absent");
       }
       p.Parent=Parent(p.Handle,pid);
