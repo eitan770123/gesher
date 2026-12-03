@@ -185,6 +185,7 @@ Not reported:
 | `android.hardware.location.gps` | Windows has a GNSS receiver (`WindowsLocation.hasGnssReceiver`) | the gps provider gets its fixes |
 | `android.hardware.bluetooth`, `.bluetooth_le` | Windows radio / LE support | docs/bluetooth.md |
 | `android.hardware.fingerprint` | a fingerprint reader in the Windows Biometric Framework's census at boot (`WinBioEnumBiometricUnits`), enrolled or not | AuthService's Class 2 (BIOMETRIC_WEAK) fingerprint sensor over `WinBioVerify` (ADR 0098); never Class 3, no CryptoObject |
+| `android.software.secure_lock_screen` | Windows Hello is configured for the signed-in user (UserConsentVerifier availability `AVAILABLE`) | `KeyguardManager.isDeviceSecure()` / `isKeyguardSecure()` (TrustService, ADR 0091 phase 2); the credential is confirmed through Windows Hello, never a virtual PIN |
 | `android.hardware.camera.any` | a Windows camera, or the selected-image camera while the Control Center's "Allow choosing an image from the PC instead of taking a photo" setting is on at the device's start (CONTRIBUTING.md, PR #487) | CameraService (docs/devices.md) |
 | `android.hardware.camera` | a camera explicitly configured as rear-mounted (`GESHER_CAMERA_REAR_ID`), or the selected-image camera ("Gesher Image Picker", a rear camera without autofocus) while that setting is on | as above; Camera2 and the legacy API report it `LENS_FACING_BACK` |
 | `android.hardware.camera.front` | a camera not configured as rear: a PC's camera faces the user (maintainer-approved desktop default, CONTRIBUTING.md) | as above; Camera2 and the legacy API report it `LENS_FACING_FRONT` (`CAMERA_FACING_FRONT`) |
@@ -216,7 +217,6 @@ promises. Absent (c): nothing implements it.
 | `android.software.device_admin`, `.managed_users` | c | DevicePolicyManager is the unmanaged stand-in; no profiles or users |
 | `android.software.picture_in_picture`, `.expanded_picture_in_picture` | c | enterPictureInPictureMode and PiP windowing (could map to a small topmost window) |
 | `android.software.freeform_window_management`, `.activities_on_secondary_displays` | c | tasks are fullscreen on one display (`WINDOWING_MODE_FULLSCREEN`) |
-| `android.software.secure_lock_screen` | c | KeyguardManager reports not secure (TrustService); needs Windows sign-in / Hello as the device credential, including auth-bound Keystore keys |
 | `android.software.autofill`, `.credentials` | c | AutofillManager / CredentialManager services |
 | `android.software.midi` | c | a MidiManager service over Windows MIDI |
 | `android.software.connectionservice`, `.telecom`, `.sip`, `.sip.voip` | c | no Telecom service; SIP is deprecated in Android |
