@@ -57,13 +57,28 @@ DWORD Handles() {
   return count;
 }
 bool HandleParity(DWORD expected) {
-  auto end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  // Handle reaping after a failed duplicate can lag on a loaded runner:
+  // run 7 failed exactly this check in device mode on windows-2025
+  // ("actual native handle count returns to warm baseline") while the same
+  // check passed in regular mode in the same run and in run 6, and every
+  // close on the rollback path is synchronous. The assertion is unchanged
+  // — the count must return to the warm baseline and stay there for 3
+  // consecutive samples — only the settle window is longer (5s, like the
+  // Toolhelp grace in the TSF supervisor fix). If it still fails, the
+  // diagnostic line below tells the next run whether the count was stuck
+  // above the baseline (a real leak) or merely fluctuating (a race).
+  auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
   unsigned stable = 0;
+  DWORD observed = 0;
   do {
-    stable = Handles() == expected ? stable + 1 : 0;
+    observed = Handles();
+    stable = observed == expected ? stable + 1 : 0;
     if (stable == 3) return true;
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   } while (std::chrono::steady_clock::now() < end);
+  std::printf("duplicate ownership handle parity: expected=%lu observed=%lu\n",
+              static_cast<unsigned long>(expected), static_cast<unsigned long>(observed));
+  std::fflush(stdout);
   return false;
 }
 bool InheritFlagIs(int fd, bool expected) {
