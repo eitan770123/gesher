@@ -1137,7 +1137,7 @@ NDK_ARCHIVE_SHARING={
 # identity qualification, not proof of Windows execution or runtime approval.
 TSF_METADATA_BASE='3b2eaca95b5ddd9cee3c3db4e430460e512eb355'
 TSF_METADATA_FEATURE_HEAD='8d955bd7b6ec85b84fa31f7df685197ddb963276'
-TSF_METADATA_QUALIFICATION_SHA256='b6f40f75fa20ebfd9e47473c2cd2a2d5dfe697dd4b01e50d2c04f925545d6e22'
+TSF_METADATA_QUALIFICATION_SHA256='f90d8a3ae788aff5a3d8e1d5d970925bfb0ec0b06e17210c409c6020e04a304e'
 TSF_METADATA_PATHS=('tools/windows4/TsfJobSupervisor.cs','tools/windows4/test-tsf-job-supervisor.ps1')
 TSF_METADATA_ADDITIONAL_SOURCE='tools/windows4/TsfOutputMetadataChecks.cs'
 def preceding_tsf_metadata_sources():
