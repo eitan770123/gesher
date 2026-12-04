@@ -102,10 +102,22 @@ active — without one, nothing below changes and the sensor stays Class 2.
    per-use key (`validitySeconds <= 0`), a strictly newer token than the
    one that authorized the last release. A failed lookup answers -1 and
    fails closed. `AndroidKeyStore` records the requirement from the spec
-   (`KeyGenParameterSpec` / `KeyProtection`, `UserAuthenticationParameters`
-   wins over the old `setUserAuthenticationRequired(true)`, which defaults
-   to `STRONG | DEVICE_CREDENTIAL`) and persists it in a trailing auth
-   table after the entries in the GKS body (nothing written when no key
+   (`KeyGenParameterSpec` / `KeyProtection`) using only the old API-23
+   getters (`isUserAuthenticationRequired`,
+   `getUserAuthenticationValidityDurationSeconds`): the API-30
+   `UserAuthenticationParameters` type and
+   `getUserAuthenticationParameters()` are not on this framework's compile
+   class path (run 11), so the authenticator type an app asked for with
+   `setUserAuthenticationParameters(...)` cannot be seen here. Every
+   auth-bound key therefore defaults to `STRONG | DEVICE_CREDENTIAL`.
+   Documented weakening (run-11 fix): a spec that asked for
+   BIOMETRIC_STRONG only is honored as STRONG-or-device-credential — a
+   device-credential authentication can release a key the app meant for
+   biometrics only. The validity window is preserved (AOSP keeps the old
+   getter in sync with the parameters), only the authenticator-type
+   distinction is lost. Restoring it needs the API-30 symbols on the
+   framework's compile class path, or a phase-3 KeyMint. The requirement
+   is persisted in a trailing auth table after the entries in the GKS body (nothing written when no key
    needs authentication, so old files stay byte-identical; a corrupt
    table — or a corrupt entry section — drops the whole read, so an
    auth-bound key is never released without its requirement). Certificates
