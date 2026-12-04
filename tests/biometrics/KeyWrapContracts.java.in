@@ -1,0 +1,169 @@
+/* Copyright (C) 2026 The Gesher Authors. SPDX-License-Identifier: Apache-2.0 */
+// Host contracts for com.gesher.app.KeystoreWrap (ADR 0099). The production
+// KeystoreWrap is inserted unchanged apart from its package and imports; no
+// Android types are involved (javax.crypto only), so no boundary stand-ins
+// are needed. A TPM is not involved here either: the wrap/unwrap of the
+// master key is WindowsKeyWrap's job (keywrap_windows_test.cc covers it),
+// and this harness tests the GKS2 format, the wrap-file codec and the
+// tamper behavior with keys made here.
+import java.io.*;
+import java.security.*;
+import java.util.*;
+import javax.crypto.*;
+import javax.crypto.spec.*;
+
+public final class KeyWrapContracts {
+    private static int failures, checks;
+
+    static void check(boolean condition, String description) {
+        checks++;
+        System.out.println((condition ? "PASS " : "FAIL ") + description);
+        if (!condition) failures++;
+    }
+
+    // A realistic GKS1 body: magic, one secret entry, no chain.
+    static byte[] gks1Body() throws Exception {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        DataOutputStream out = new DataOutputStream(bytes);
+        out.writeInt(1);
+        out.writeUTF("test-alias");
+        out.writeByte(1);  // SECRET
+        out.writeLong(1700000000000L);
+        out.writeUTF("AES");
+        byte[] key = new byte[32];
+        for (int i = 0; i < key.length; i++) key[i] = (byte) i;
+        out.writeInt(key.length);
+        out.write(key);
+        out.writeInt(0);  // no chain
+        out.flush();
+        return bytes.toByteArray();
+    }
+
+    public static void main(String[] args) throws Exception {
+        SecretKey master = KeystoreWrap.newMasterKey();
+        SecretKey other = KeystoreWrap.newMasterKey();
+        byte[] body = gks1Body();
+
+        // --- the format ---------------------------------------------------
+        check(KeystoreWrap.isGks2(KeystoreWrap.MAGIC_GKS2), "GKS2 magic is detected");
+        check(KeystoreWrap.isGks1(KeystoreWrap.MAGIC_GKS1), "GKS1 magic is detected");
+        check(!KeystoreWrap.isGks2(KeystoreWrap.MAGIC_GKS1), "GKS1 is not GKS2");
+        check(!KeystoreWrap.isGks1(KeystoreWrap.MAGIC_GKS2), "GKS2 is not GKS1");
+
+        byte[] sealed = KeystoreWrap.encrypt(body, master);
+        check(sealed.length == 4 + 12 + body.length + 16,
+                "GKS2 is magic + nonce + ciphertext + 16-byte tag");
+        check(Arrays.equals(KeystoreWrap.decrypt(sealed, master), body),
+                "GKS2 decrypts to the GKS1 body");
+        check(Arrays.equals(KeystoreWrap.decrypt(sealed, master), body),
+                "decrypt is repeatable");
+
+        byte[] sealed2 = KeystoreWrap.encrypt(body, master);
+        check(!Arrays.equals(sealed, sealed2), "two encryptions differ (random nonce)");
+        check(Arrays.equals(KeystoreWrap.decrypt(sealed2, master), body),
+                "the second encryption decrypts too");
+
+        check(Arrays.equals(KeystoreWrap.decrypt(KeystoreWrap.encrypt(new byte[0], master), master),
+                new byte[0]), "an empty payload round-trips");
+
+        // --- tampering ------------------------------------------------------
+        byte[] flipped = sealed.clone();
+        flipped[4 + 12] ^= 0x01;  // first ciphertext byte
+        boolean threw = false;
+        try {
+            KeystoreWrap.decrypt(flipped, master);
+        } catch (GeneralSecurityException expected) {
+            threw = true;
+        }
+        check(threw, "a flipped ciphertext byte fails authentication");
+
+        byte[] flippedTag = sealed.clone();
+        flippedTag[flippedTag.length - 1] ^= 0x01;  // last tag byte
+        threw = false;
+        try {
+            KeystoreWrap.decrypt(flippedTag, master);
+        } catch (GeneralSecurityException expected) {
+            threw = true;
+        }
+        check(threw, "a flipped tag byte fails authentication");
+
+        threw = false;
+        try {
+            KeystoreWrap.decrypt(sealed, other);
+        } catch (GeneralSecurityException expected) {
+            threw = true;
+        }
+        check(threw, "the wrong master key fails authentication");
+
+        threw = false;
+        try {
+            KeystoreWrap.decrypt(Arrays.copyOf(sealed, 10), master);
+        } catch (GeneralSecurityException expected) {
+            threw = true;
+        }
+        check(threw, "a truncated GKS2 file is refused");
+
+        byte[] gks1 = new byte[4 + body.length];
+        gks1[0] = (byte) 0x47; gks1[1] = (byte) 0x4b; gks1[2] = (byte) 0x53; gks1[3] = (byte) 0x31;
+        System.arraycopy(body, 0, gks1, 4, body.length);
+        threw = false;
+        try {
+            KeystoreWrap.decrypt(gks1, master);
+        } catch (GeneralSecurityException expected) {
+            threw = true;
+        }
+        check(threw, "a GKS1 file is not accepted as GKS2");
+
+        // --- the master key ---------------------------------------------------
+        check(master.getEncoded().length == 32, "a master key is 32 bytes");
+        check(!Arrays.equals(master.getEncoded(), other.getEncoded()),
+                "two master keys differ");
+        boolean bad = false;
+        try {
+            KeystoreWrap.masterKeyFromBytes(new byte[16]);
+        } catch (IllegalArgumentException expected) {
+            bad = true;
+        }
+        check(bad, "a 16-byte master key is refused");
+        check(Arrays.equals(KeystoreWrap.masterKeyFromBytes(master.getEncoded()).getEncoded(),
+                master.getEncoded()), "masterKeyFromBytes round-trips");
+
+        // --- the wrap file ------------------------------------------------------
+        byte[] fakeWrapped = new byte[256];
+        for (int i = 0; i < fakeWrapped.length; i++) fakeWrapped[i] = (byte) (255 - i);
+        byte[] file = KeystoreWrap.encodeWrapFile(fakeWrapped);
+        check(file.length == 8 + 256, "a wrap file is magic + length + the blob");
+        check(Arrays.equals(KeystoreWrap.decodeWrapFile(file), fakeWrapped),
+                "a wrap file round-trips");
+        boolean ioThrew = false;
+        try {
+            byte[] badMagic = file.clone();
+            badMagic[3] ^= 0x01;
+            KeystoreWrap.decodeWrapFile(badMagic);
+        } catch (IOException expected) {
+            ioThrew = true;
+        }
+        check(ioThrew, "a wrap file with a bad magic is refused");
+        ioThrew = false;
+        try {
+            KeystoreWrap.decodeWrapFile(Arrays.copyOf(file, 5));
+        } catch (IOException expected) {
+            ioThrew = true;
+        }
+        check(ioThrew, "a truncated wrap file is refused");
+        ioThrew = false;
+        try {
+            byte[] badLength = file.clone();
+            badLength[7] = (byte) 0xff;
+            KeystoreWrap.decodeWrapFile(badLength);
+        } catch (IOException expected) {
+            ioThrew = true;
+        }
+        check(ioThrew, "a wrap file with a bad length is refused");
+
+        System.out.println(checks + " checks, " + failures + " failures");
+        if (failures != 0) System.exit(1);
+    }
+}
+
+// PRODUCTION_WRAP
