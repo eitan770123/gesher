@@ -5,7 +5,11 @@ TrustService.isDeviceSecure and IWindowManager.isKeyguardSecure from WindowsHell
 availability, FEATURE_SECURE_LOCK_SCREEN with it, one shared backend in Services, and the
 ACTION_CONFIRM_DEVICE_CREDENTIAL activity (ConfirmDeviceCredential, server-owned like the
 account chooser: a Windows Hello confirmation is RESULT_OK, anything else RESULT_CANCELED).
-Phase 3 still waits for the scope questions at the end to be answered by maintainers.
+Phase 3 still waits for the scope questions at the end to be answered by maintainers,
+except its keystore route (point 3 below): that is implemented as ADR 0099 phases 1
+and 2 — TPM-wrapped keys at rest, auth tokens, `operationId` honoured, and the
+fingerprint reported `BIOMETRIC_STRONG` when a TPM is present. A TPM-backed KeyMint
+for attestation is still phase 3 and still open.
 
 ## Context
 
@@ -145,7 +149,12 @@ the same `isDeviceSecure` as `credentialAvailable`, so the two must never disagr
 
 `BIOMETRIC_STRONG` (Class 3) is defined by keystore integration: a successful Strong
 biometric adds a HardwareAuthToken that releases auth-bound keys and crypto operations
-(`operationId`). `BIOMETRIC_WEAK` (Class 2) needs a real biometric match but no key
+(`operationId`). In Gesher that token is `AuthService`'s recorded confirmation, and
+the strength is dynamic (ADR 0099 phase 2): `BIOMETRIC_STRONG` exactly when a TPM
+key is active (`Host.isTpmAvailable()`), `BIOMETRIC_WEAK` otherwise. A STRONG
+confirmation releases an auth-bound key only while the token is fresh — inside the
+validity window, or, for a per-use key, only with a strictly newer token than the
+last release. `BIOMETRIC_WEAK` (Class 2) needs a real biometric match but no key
 binding. `DEVICE_CREDENTIAL` is the PIN/pattern/password; confirming it also adds an
 auth token (gatekeeper's attestation). `FingerprintManager` exists only with
 `FEATURE_FINGERPRINT` (`getServiceOrThrow` for targetSdk ≥ 26).
@@ -207,10 +216,17 @@ authoring environment):
    not change TrustService (still false), hence no production behavior where a
    credential is offered. Phase 2 makes TrustService and the auth service read the same
    backend answer.
-5. **A crypto-bound request (`operationId != 0`) is not confirmed** while Gesher's
-   keystore cannot receive an auth token: it ends with
-   `BIOMETRIC_ERROR_HW_UNAVAILABLE`, never success. (With Gesher's software keystore
-   `CryptoObject.getOpId()` already throws in the app, so this is defensive.)
+5. **A crypto-bound request (`operationId != 0`) is confirmed only with a
+   fresh auth token on a TPM machine** (ADR 0099 phase 2): `start()` runs
+   the prompt when `AuthService` holds a token for the request's
+   authenticators from the last 60 s and a TPM key is active, and ends
+   with `BIOMETRIC_ERROR_HW_UNAVAILABLE` otherwise — the current prompt
+   keeps running. Without a TPM the request is always refused. (With
+   Gesher's software keystore `CryptoObject.getOpId()` already throws in
+   the app, so this is defensive; and the single-prompt CryptoObject flow
+   of a phone still cannot work securely here — `getKey` is the release
+   point, there is no use-time hook — so the supported flow is
+   authenticate first, then `getKey` and use.)
 6. **Outcome mapping** for a credential confirmation:
 
    | Windows result | Android callback |
@@ -265,8 +281,14 @@ authoring environment):
    Phase 1 done (ADR 0099): the keys at rest are wrapped by a TPM key through the
    Platform Crypto Provider (chosen over the Passport KSP: a plain persisted RSA
    key usable from synchronous native code), GKS2 format with backward-compatible
-   migration, no software fallback. Still open: auth tokens, `operationId`,
-   `setUserAuthenticationRequired` enforcement (phase 2).
+   migration, no software fallback. Phase 2 done (ADR 0099): `AuthService`
+   records every confirmation as a token, `getLastAuthenticationTime` answers
+   from the tokens, `AndroidKeyStore` enforces `setUserAuthenticationRequired`
+   through `AuthGate` (a TPM-wrapped store and a fresh token, window or
+   per-use), `operationId` is honoured with a fresh token, and the fingerprint
+   is reported `BIOMETRIC_STRONG` exactly when a TPM key is active. Still
+   open (phase 3): a KeyMint / keystore2 for attestation and true operation
+   binding, so a single-prompt CryptoObject flow can work.
 4. Biometric classes only if open question 2 finds a truthful signal.
 
 ## Open questions for maintainers
@@ -286,8 +308,14 @@ authoring environment):
 4. Keystore enforcement: should phase 3 wrap the existing software keystore with a
    Hello/TPM key, or should auth-bound key generation fail until it exists
    (`InvalidAlgorithmParameterException`/`UserNotAuthenticatedException` as a device
-   without a secure lock screen would)? Today such keys are created and usable without
-   authentication.
+   without a secure lock screen would)? Answered by ADR 0099 phase 2: fail at
+   use, not at generation. An auth-bound key is created normally and its
+   requirement is recorded, but `getKey`/`getEntry` throws
+   `UnrecoverableKeyException`/`UnrecoverableEntryException` until a fresh
+   authentication releases it — on a machine without a TPM it is never
+   released. Failing at generation would have broken apps that create the
+   key before the user ever authenticates; failing at use keeps the key
+   unusable without authentication, which is the property that matters.
 5. Lockout: is `BIOMETRIC_ERROR_LOCKOUT` the right code for Windows' RetriesExhausted on
    a credential prompt (AOSP's credential UI handles its own throttling)?
 
