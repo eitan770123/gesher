@@ -79,10 +79,13 @@ import javax.security.auth.x500.X500Principal;
  * written to the file once it does.
  */
 public final class AndroidKeyStore extends Provider {
+    private static final long serialVersionUID = 1L;
+
     static final String NAME = "AndroidKeyStore";
     static final String FILE = ".gesher-keystore";
 
-    public AndroidKeyStore() {
+    @SuppressWarnings("deprecation")  // Provider(String, double, String) is the only
+    public AndroidKeyStore() {        // constructor Android's Provider offers.
         super(NAME, 1.0, "Gesher's AndroidKeyStore: software keys in the app's data directory");
         put("KeyStore." + NAME, Spi.class.getName());
         put("KeyGenerator.AES", Aes.class.getName());
@@ -169,21 +172,23 @@ public final class AndroidKeyStore extends Provider {
 
     /**
      * The auth requirement of a KeyGenParameterSpec or KeyProtection, or null when the
-     * key needs no authentication. Without explicit parameters (the old
-     * setUserAuthenticationRequired(true)) the key accepts a Strong biometric or the
-     * device credential, usable for the spec's validity window (per-use when -1).
+     * key needs no authentication. Only the old API-23 getters are read
+     * ({@code isUserAuthenticationRequired} and
+     * {@code getUserAuthenticationValidityDurationSeconds}): the API-30
+     * {@code UserAuthenticationParameters} type and {@code getUserAuthenticationParameters()}
+     * are not on this framework's compile class path, so the authenticator type an
+     * app asked for with {@code setUserAuthenticationParameters(...)} cannot be seen
+     * here. Every auth-bound key therefore accepts a Strong biometric or the device
+     * credential, usable for the spec's validity window (per-use when -1). That is a
+     * deliberate, documented weakening for a spec that asked for BIOMETRIC_STRONG
+     * only (ADR 0099): the provider cannot express the distinction with the old
+     * getters, and refusing such keys outright would break the phase-2 feature.
      */
-    @SuppressWarnings("deprecation")  // the old-style validity getter, for pre-30 specs
-    private static AuthRequirement requirement(boolean required, int validitySeconds,
-            android.security.keystore.UserAuthenticationParameters params) {
+    private static AuthRequirement requirement(boolean required, int validitySeconds) {
         if (!required) return null;
         int authenticators = android.hardware.biometrics.BiometricManager.Authenticators
                 .BIOMETRIC_STRONG
                 | android.hardware.biometrics.BiometricManager.Authenticators.DEVICE_CREDENTIAL;
-        if (params != null) {
-            authenticators = params.getAuthenticatorType();
-            validitySeconds = params.getValidityDurationSeconds();
-        }
         return new AuthRequirement(authenticators, validitySeconds);
     }
 
@@ -513,7 +518,7 @@ public final class AndroidKeyStore extends Provider {
                     magic.flush();
                     file = withMagic.toByteArray();
                 }
-            } catch (IOException | KeyStoreException | java.security.GeneralSecurityException e) {
+            } catch (IOException | java.security.GeneralSecurityException e) {
                 log("cannot write " + sFile + ", the keys stay in memory: " + e);
                 return;
             }
@@ -732,8 +737,7 @@ public final class AndroidKeyStore extends Provider {
                 android.security.keystore.KeyProtection protection =
                         (android.security.keystore.KeyProtection) param;
                 requirement = requirement(protection.isUserAuthenticationRequired(),
-                        protection.getUserAuthenticationValidityDurationSeconds(),
-                        protection.getUserAuthenticationParameters());
+                        protection.getUserAuthenticationValidityDurationSeconds());
             }
             if (entry instanceof KeyStore.SecretKeyEntry) {
                 Store.put(alias, new Entry(SECRET,
@@ -742,7 +746,7 @@ public final class AndroidKeyStore extends Provider {
             } else if (entry instanceof KeyStore.PrivateKeyEntry) {
                 KeyStore.PrivateKeyEntry p = (KeyStore.PrivateKeyEntry) entry;
                 Store.put(alias, new Entry(PRIVATE, p.getPrivateKey(),
-                        (Certificate[]) p.getCertificateChain().clone(), new Date(), requirement));
+                        p.getCertificateChain().clone(), new Date(), requirement));
             } else if (entry instanceof KeyStore.TrustedCertificateEntry) {
                 engineSetCertificateEntry(alias,
                         ((KeyStore.TrustedCertificateEntry) entry).getTrustedCertificate());
@@ -815,8 +819,7 @@ public final class AndroidKeyStore extends Provider {
             // ADR 0099 phase 2: the spec's user-authentication requirement is recorded on
             // the entry; the key is released only with a fresh token (AuthGate).
             requirement = requirement(spec.isUserAuthenticationRequired(),
-                    spec.getUserAuthenticationValidityDurationSeconds(),
-                    spec.getUserAuthenticationParameters());
+                    spec.getUserAuthenticationValidityDurationSeconds());
         }
 
         @Override
@@ -922,8 +925,7 @@ public final class AndroidKeyStore extends Provider {
                 // ADR 0099 phase 2: the spec's user-authentication requirement is recorded
                 // on the entry; the key is released only with a fresh token (AuthGate).
                 requirement = requirement(spec.isUserAuthenticationRequired(),
-                        spec.getUserAuthenticationValidityDurationSeconds(),
-                        spec.getUserAuthenticationParameters());
+                        spec.getUserAuthenticationValidityDurationSeconds());
             } else if (params instanceof android.security.KeyPairGeneratorSpec) {
                 android.security.KeyPairGeneratorSpec spec =
                         (android.security.KeyPairGeneratorSpec) params;
