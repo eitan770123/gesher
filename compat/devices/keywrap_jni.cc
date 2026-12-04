@@ -25,22 +25,7 @@ namespace keywrap = gesher::devices::keywrap;
 // Status codes, as WindowsKeyWrap.java reads them.
 constexpr jint kReady = 0;
 constexpr jint kNoProvider = 1;
-constexpr jint kNoKey = 2;
-constexpr jint kNotHardware = 3;
-constexpr jint kCanceled = 4;
 constexpr jint kError = 5;
-
-jint ToJava(keywrap::Status status) {
-  switch (status) {
-    case keywrap::Status::kReady: return kReady;
-    case keywrap::Status::kNoProvider: return kNoProvider;
-    case keywrap::Status::kNoKey: return kNoKey;
-    case keywrap::Status::kNotHardware: return kNotHardware;
-    case keywrap::Status::kCanceled: return kCanceled;
-    case keywrap::Status::kError: return kError;
-  }
-  return kError;
-}
 
 void SetInt(JNIEnv* env, jintArray array, int index, jint value) {
   if (array != nullptr && env->GetArrayLength(array) > index) {
