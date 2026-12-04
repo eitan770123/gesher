@@ -31,7 +31,7 @@ public final class AuthServiceContracts {
 
     static final class TestHost implements AuthService.Host {
         final Set<String> granted = new HashSet<>(Set.of(Manifest.permission.USE_BIOMETRIC));
-        boolean appOpAllowed = true, foreground = true, deviceSecure;
+        boolean appOpAllowed = true, foreground = true, deviceSecure, tpmAvailable;
         final ArrayDeque<Runnable> queue = new ArrayDeque<>();
         public boolean hasPermission(String permission, int pid, int uid) {
             return pid == Binder.callingPid && uid == Binder.callingUid && granted.contains(permission);
@@ -39,6 +39,7 @@ public final class AuthServiceContracts {
         public boolean noteUseBiometric(int uid, String packageName) { return packageName != null && appOpAllowed; }
         public boolean isForeground(int uid, int pid) { return foreground; }
         public boolean isDeviceSecure(int userId) { return deviceSecure; }
+        public boolean isTpmAvailable() { return tpmAvailable; }
         public CharSequence string(String name) { return "res:" + name; }
         public synchronized void post(Runnable work) { queue.add(work); }
         void drain() {
@@ -400,7 +401,7 @@ public final class AuthServiceContracts {
         service.authenticate(new Token(), 0x1234L, 0, r, "com.example.bank", prompt(CRED));
         host.drain();
         check(backend.requests.isEmpty() && r.calls.equals(List.of("error(1,1,0)")),
-                "a keystore-bound request (operationId) is never confirmed: HW_UNAVAILABLE");
+                "a keystore-bound request (operationId) without a TPM and a fresh token: HW_UNAVAILABLE");
         backend.verifyThrows = new IllegalStateException("no window");
         r = new Receiver("d");
         start(r, new Token(), prompt(CRED));
@@ -714,13 +715,109 @@ public final class AuthServiceContracts {
         service.authenticate(new Token(), 77L, 0, r, "com.example.bank", prompt(WEAK));
         host.drain();
         check(reader.requests.isEmpty() && r.calls.equals(List.of("error(2,1,0)")),
-                "a keystore operation asking WEAK: never confirmed by the reader (HW_UNAVAILABLE)");
+                "a keystore operation asking WEAK without a TPM and a fresh token: HW_UNAVAILABLE");
+    }
+
+    // --- auth tokens (ADR 0099 phase 2): the TPM makes the reader Strong ---------------
+
+    static void tokens() throws Exception {
+        // Without a TPM the reader stays Class 2, even after a match.
+        freshReader(false, WindowsFingerprintBackend.AVAILABLE);
+        check(service.canAuthenticate("p", 0, STRONG) == 12,
+                "no TPM: BIOMETRIC_STRONG is NO_HARDWARE (12)");
+        Receiver r = new Receiver("w");
+        start(r, new Token(), prompt(WEAK));
+        host.drain();
+        reader.complete(0, WindowsFingerprintBackend.VERIFIED);
+        host.drain();
+        check(r.calls.equals(List.of("succeeded(2)")), "no TPM: a WEAK match still succeeds");
+        check(service.getLastAuthenticationTime(0, WEAK) > 0,
+                "no TPM: the WEAK match is recorded");
+        check(service.getLastAuthenticationTime(0, STRONG) == -1L,
+                "no TPM: a WEAK match never answers a STRONG request");
+        r = new Receiver("w2");
+        service.authenticate(new Token(), 77L, 0, r, "com.example.bank", prompt(WEAK));
+        host.drain();
+        check(reader.requests.size() == 1 && r.calls.equals(List.of("error(2,1,0)")),
+                "no TPM: an operationId prompt is refused even with a fresh token");
+
+        // With a TPM the reader is Strong: the match answers STRONG too.
+        freshReader(false, WindowsFingerprintBackend.AVAILABLE);
+        host.tpmAvailable = true;
+        check(service.canAuthenticate("p", 0, STRONG) == 0, "TPM: BIOMETRIC_STRONG is SUCCESS");
+        check(service.canAuthenticate("p", 0, WEAK) == 0, "TPM: BIOMETRIC_WEAK is SUCCESS");
+        check("res:fingerprint_app_setting_name".equals(String.valueOf(service.getButtonLabel(0, "p", STRONG))),
+                "TPM: the STRONG label is the fingerprint's");
+        check(service.getLastAuthenticationTime(0, STRONG) == -1L,
+                "TPM: no Strong authentication before a match");
+        r = new Receiver("s");
+        start(r, new Token(), prompt(STRONG));
+        host.drain();
+        check(reader.requests.size() == 1, "TPM: a STRONG prompt asks the reader");
+        reader.complete(0, WindowsFingerprintBackend.VERIFIED);
+        host.drain();
+        check(r.calls.equals(List.of("succeeded(2)")), "TPM: a STRONG match succeeds");
+        long strongTime = service.getLastAuthenticationTime(0, STRONG);
+        check(strongTime > 0, "TPM: the Strong match is recorded for STRONG");
+        check(service.getLastAuthenticationTime(0, WEAK) == strongTime,
+                "TPM: a Strong match also answers WEAK, at the same time");
+        // A key-bound prompt without a prior authentication is refused...
+        freshReader(false, WindowsFingerprintBackend.AVAILABLE);
+        host.tpmAvailable = true;
+        r = new Receiver("s2");
+        service.authenticate(new Token(), 77L, 0, r, "com.example.bank", prompt(STRONG));
+        host.drain();
+        check(reader.requests.isEmpty() && r.calls.equals(List.of("error(2,1,0)")),
+                "TPM: an operationId prompt without a fresh token is refused");
+        // ...and approved with one: authenticate first, then the CryptoObject prompt.
+        r = new Receiver("s3");
+        start(r, new Token(), prompt(STRONG));
+        host.drain();
+        reader.complete(0, WindowsFingerprintBackend.VERIFIED);
+        host.drain();
+        check(r.calls.equals(List.of("succeeded(2)")), "TPM: the plain prompt succeeds first");
+        r = new Receiver("s4");
+        service.authenticate(new Token(), 77L, 0, r, "com.example.bank", prompt(STRONG));
+        host.drain();
+        check(reader.requests.size() == 2 && r.calls.isEmpty(),
+                "TPM: an operationId prompt with a fresh token runs");
+        reader.complete(1, WindowsFingerprintBackend.VERIFIED);
+        host.drain();
+        check(r.calls.equals(List.of("succeeded(2)")), "TPM: the key-bound prompt succeeds");
+        check(service.getLastAuthenticationTime(0, STRONG) > 0,
+                "TPM: the key-bound prompt records a new token");
+
+        // The device credential, same rule: a fresh credential token opens the prompt.
+        fresh(true, true);
+        host.tpmAvailable = true;
+        r = new Receiver("c0");
+        service.authenticate(new Token(), 99L, 0, r, "com.example.bank", prompt(CRED));
+        host.drain();
+        check(backend.requests.isEmpty() && r.calls.equals(List.of("error(1,1,0)")),
+                "TPM: a credential operationId prompt without a token is refused");
+        r = new Receiver("c1");
+        start(r, new Token(), prompt(CRED));
+        host.drain();
+        backend.complete(0, WindowsHelloBackend.VERIFIED);
+        host.drain();
+        check(r.calls.equals(List.of("succeeded(1)")), "TPM: the plain credential prompt succeeds");
+        check(service.getLastAuthenticationTime(0, CRED) > 0,
+                "TPM: the credential confirmation is recorded");
+        r = new Receiver("c2");
+        service.authenticate(new Token(), 99L, 0, r, "com.example.bank", prompt(CRED));
+        host.drain();
+        check(backend.requests.size() == 2 && r.calls.isEmpty(),
+                "TPM: a credential operationId prompt with a fresh token runs");
+        backend.complete(1, WindowsHelloBackend.VERIFIED);
+        host.drain();
+        check(r.calls.equals(List.of("succeeded(1)")), "TPM: the key-bound credential prompt succeeds");
     }
 
     public static void main(String[] args) throws Exception {
         unavailable();
         available();
         fingerprint();
+        tokens();
         binderPermissions();
         System.out.println(checks + " checks, " + failures + " failures");
         if (failures != 0) System.exit(1);
@@ -844,6 +941,11 @@ interface IInvalidationCallback {
 
 final class UserHandle {
     static int getCallingUserId() { return 0; }
+}
+
+final class SystemClock {
+    // One JVM here, so nanoTime is the shared clock; production is elapsedRealtime.
+    static long elapsedRealtime() { return System.nanoTime() / 1_000_000; }
 }
 
 final class SystemServer {

@@ -74,6 +74,22 @@ final class AuthServiceHost implements AuthService.Host {
         }
     }
 
+    private Boolean mTpmAvailable;  // cached: TPM presence does not change at runtime
+
+    @Override
+    public synchronized boolean isTpmAvailable() {
+        if (mTpmAvailable != null) return mTpmAvailable;
+        boolean available = false;
+        try {
+            WindowsKeyWrap wrap = WindowsKeyWrap.create();
+            if (wrap != null) available = wrap.status(new int[1]) == WindowsKeyWrap.READY;
+        } catch (RuntimeException e) {
+            SystemServer.log("auth: TPM status not available: " + e);
+        }
+        mTpmAvailable = available;
+        return available;
+    }
+
     @Override
     public CharSequence string(String name) {
         Resources res = Resources.getSystem();

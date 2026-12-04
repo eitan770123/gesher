@@ -25,6 +25,8 @@ import java.security.Provider;
 import java.security.SecureRandom;
 import java.security.Security;
 import java.security.Signature;
+import java.security.UnrecoverableEntryException;
+import java.security.UnrecoverableKeyException;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
@@ -70,9 +72,11 @@ import javax.security.auth.x500.X500Principal;
  * unwrap — Windows asks for Hello on every unwrap, once per process. Without
  * a TPM the file stays GKS1, unencrypted, as before: the Windows user's
  * profile protects it, nothing binds it to the hardware or to the user's
- * authentication. Authorizations in the spec (purposes, user authentication,
- * StrongBox, attestation) are not enforced. Before the app's Application exists, keys
- * are kept in memory and written to the file once it does.
+ * authentication. User authentication from the spec is enforced (ADR 0099 phase 2):
+ * a key that requires it leaves the store only with a fresh auth token (AuthGate),
+ * and only from a TPM-wrapped store. Purposes, StrongBox and attestation are still
+ * not enforced. Before the app's Application exists, keys are kept in memory and
+ * written to the file once it does.
  */
 public final class AndroidKeyStore extends Provider {
     static final String NAME = "AndroidKeyStore";
@@ -123,13 +127,69 @@ public final class AndroidKeyStore extends Provider {
         final Key key;               // SECRET, PRIVATE
         final Certificate[] chain;   // PRIVATE: the key's chain; TRUSTED: the certificate
         final Date created;
+        /** Whether the key needs user authentication to leave the store (ADR 0099 phase 2). */
+        final boolean authRequired;
+        /** Seconds an authentication stays fresh for this key; at most 0: every use. */
+        final int authValiditySeconds;
+        /** The authenticators the key accepts (BiometricManager.Authenticators). */
+        final int authAuthenticators;
 
         Entry(int kind, Key key, Certificate[] chain, Date created) {
+            this(kind, key, chain, created, null);
+        }
+
+        Entry(int kind, Key key, Certificate[] chain, Date created,
+                AuthRequirement requirement) {
             this.kind = kind;
             this.key = key;
             this.chain = chain;
             this.created = created;
+            this.authRequired = requirement != null;
+            this.authValiditySeconds = requirement != null ? requirement.validitySeconds : -1;
+            this.authAuthenticators = requirement != null ? requirement.authenticators : 0;
         }
+
+        /** This entry with its auth requirement (read from the file's auth table). */
+        Entry withAuth(boolean required, int validitySeconds, int authenticators) {
+            return new Entry(kind, key, chain, created,
+                    required ? new AuthRequirement(authenticators, validitySeconds) : null);
+        }
+    }
+
+    /** The user-authentication requirement of a key, from its spec or protection. */
+    private static final class AuthRequirement {
+        final int authenticators;
+        final int validitySeconds;
+
+        AuthRequirement(int authenticators, int validitySeconds) {
+            this.authenticators = authenticators;
+            this.validitySeconds = validitySeconds;
+        }
+    }
+
+    /**
+     * The auth requirement of a KeyGenParameterSpec or KeyProtection, or null when the
+     * key needs no authentication. Without explicit parameters (the old
+     * setUserAuthenticationRequired(true)) the key accepts a Strong biometric or the
+     * device credential, usable for the spec's validity window (per-use when -1).
+     */
+    @SuppressWarnings("deprecation")  // the old-style validity getter, for pre-30 specs
+    private static AuthRequirement requirement(boolean required, int validitySeconds,
+            android.security.keystore.UserAuthenticationParameters params) {
+        if (!required) return null;
+        int authenticators = android.hardware.biometrics.BiometricManager.Authenticators
+                .BIOMETRIC_STRONG
+                | android.hardware.biometrics.BiometricManager.Authenticators.DEVICE_CREDENTIAL;
+        if (params != null) {
+            authenticators = params.getAuthenticatorType();
+            validitySeconds = params.getValidityDurationSeconds();
+        }
+        return new AuthRequirement(authenticators, validitySeconds);
+    }
+
+    /** Whether this process's store is TPM-wrapped (AuthGate's hardware gate). */
+    static boolean isHardwareBacked() {
+        return Store.isHardwareBacked();
     }
 
     /**
@@ -272,6 +332,12 @@ public final class AndroidKeyStore extends Provider {
             sLength = sFile.length();
         }
 
+        /** Whether this store's keys are TPM-wrapped: the master key was unwrapped. */
+        static synchronized boolean isHardwareBacked() {
+            sync();
+            return sMasterKey != null;
+        }
+
         static synchronized Entry get(String alias) {
             sync();
             return sEntries.get(alias);
@@ -323,10 +389,46 @@ public final class AndroidKeyStore extends Provider {
                     }
                     out.put(alias, new Entry(kind, key, chain, created));
                 }
+                // ADR 0099 phase 2: the auth table follows the entries (nothing for a file
+                // without auth-bound keys, so old files read exactly as before). A corrupt
+                // table drops the whole read: entries without their requirements would be
+                // released without authentication.
+                try {
+                    readAuthTable(in, out);
+                } catch (IOException e) {
+                    log("cannot read the auth table of " + f + ", its keys are not used: " + e);
+                    return new LinkedHashMap<>();
+                }
             } catch (IOException | java.security.GeneralSecurityException e) {
+                // A file that cannot be read whole yields no keys at all: a partial
+                // read could hold an auth-bound key before its auth table was read,
+                // and releasing it without authentication would defeat phase 2.
                 log("cannot read " + f + ", its keys are not used: " + e);
+                return new LinkedHashMap<>();
             }
             return out;
+        }
+
+        /**
+         * The auth table: the entries that need user authentication. Nothing follows the
+         * entries of a file without one, so a legacy file — and an old build reading a
+         * new file — is unaffected. Layout: the count, then per entry the alias, 1, the
+         * validity seconds and the authenticators mask.
+         */
+        private static void readAuthTable(DataInputStream in, Map<String, Entry> out)
+                throws IOException {
+            if (in.available() == 0) return;
+            int count = in.readInt();
+            for (int i = 0; i < count; i++) {
+                String alias = in.readUTF();
+                boolean required = in.readByte() != 0;
+                int validitySeconds = in.readInt();
+                int authenticators = in.readInt();
+                Entry e = out.get(alias);
+                if (e != null && required) {
+                    out.put(alias, e.withAuth(true, validitySeconds, authenticators));
+                }
+            }
         }
 
         /**
@@ -378,6 +480,21 @@ public final class AndroidKeyStore extends Provider {
                     writeBytes(out, parts[0]);
                     out.writeInt(parts.length - 1);
                     for (int i = 1; i < parts.length; i++) writeBytes(out, parts[i]);
+                }
+                // ADR 0099 phase 2: the auth table follows the entries. Nothing is written
+                // for a store without auth-bound keys, so its files stay byte-identical.
+                int authCount = 0;
+                for (Entry entry : sEntries.values()) if (entry.authRequired) authCount++;
+                if (authCount > 0) {
+                    out.writeInt(authCount);
+                    for (Map.Entry<String, Entry> e : sEntries.entrySet()) {
+                        Entry entry = e.getValue();
+                        if (!entry.authRequired) continue;
+                        out.writeUTF(e.getKey());
+                        out.writeByte(1);
+                        out.writeInt(entry.authValiditySeconds);
+                        out.writeInt(entry.authAuthenticators);
+                    }
                 }
                 out.flush();
                 byte[] body = bytes.toByteArray();
@@ -458,9 +575,16 @@ public final class AndroidKeyStore extends Provider {
     /** KeyStore "AndroidKeyStore": load(null) only, the keys are the Store's. */
     public static final class Spi extends KeyStoreSpi {
         @Override
-        public Key engineGetKey(String alias, char[] password) {
+        public Key engineGetKey(String alias, char[] password)
+                throws NoSuchAlgorithmException, UnrecoverableKeyException {
             Entry e = alias != null ? Store.get(alias) : null;
-            return e != null ? e.key : null;
+            if (e == null || e.key == null) return null;
+            if (e.authRequired) {
+                // ADR 0099 phase 2: the key leaves the store only with a fresh token, from
+                // a TPM-wrapped store. Certificates are public and are not gated.
+                AuthGate.requireRelease(e.authAuthenticators, e.authValiditySeconds, alias);
+            }
+            return e.key;
         }
 
         @Override
@@ -576,9 +700,15 @@ public final class AndroidKeyStore extends Provider {
 
         /** Entries without a password, as Android's (KeyProtection is a ProtectionParameter). */
         @Override
-        public KeyStore.Entry engineGetEntry(String alias, KeyStore.ProtectionParameter param) {
+        public KeyStore.Entry engineGetEntry(String alias, KeyStore.ProtectionParameter param)
+                throws KeyStoreException, NoSuchAlgorithmException, UnrecoverableEntryException {
             Entry e = alias != null ? Store.get(alias) : null;
             if (e == null) return null;
+            if (e.authRequired && !AuthGate.authorizesRelease(
+                    e.authAuthenticators, e.authValiditySeconds, alias)) {
+                throw new UnrecoverableEntryException("user authentication required for " + alias
+                        + ": no fresh authentication, or the store is not TPM-wrapped");
+            }
             switch (e.kind) {
                 case SECRET:
                     return new KeyStore.SecretKeyEntry((SecretKey) e.key);
@@ -589,16 +719,30 @@ public final class AndroidKeyStore extends Provider {
             }
         }
 
-        /** Imports a key or certificate; the protection (KeyProtection) is not enforced. */
+        /**
+         * Imports a key or certificate. A KeyProtection that requires user authentication
+         * is recorded on the entry (ADR 0099 phase 2); the key is then released only
+         * with a fresh token.
+         */
         @Override
         public void engineSetEntry(String alias, KeyStore.Entry entry,
                 KeyStore.ProtectionParameter param) throws KeyStoreException {
+            AuthRequirement requirement = null;
+            if (param instanceof android.security.keystore.KeyProtection) {
+                android.security.keystore.KeyProtection protection =
+                        (android.security.keystore.KeyProtection) param;
+                requirement = requirement(protection.isUserAuthenticationRequired(),
+                        protection.getUserAuthenticationValidityDurationSeconds(),
+                        protection.getUserAuthenticationParameters());
+            }
             if (entry instanceof KeyStore.SecretKeyEntry) {
-                engineSetKeyEntry(alias, ((KeyStore.SecretKeyEntry) entry).getSecretKey(), null,
-                        null);
+                Store.put(alias, new Entry(SECRET,
+                        ((KeyStore.SecretKeyEntry) entry).getSecretKey(), new Certificate[0],
+                        new Date(), requirement));
             } else if (entry instanceof KeyStore.PrivateKeyEntry) {
                 KeyStore.PrivateKeyEntry p = (KeyStore.PrivateKeyEntry) entry;
-                engineSetKeyEntry(alias, p.getPrivateKey(), null, p.getCertificateChain());
+                Store.put(alias, new Entry(PRIVATE, p.getPrivateKey(),
+                        (Certificate[]) p.getCertificateChain().clone(), new Date(), requirement));
             } else if (entry instanceof KeyStore.TrustedCertificateEntry) {
                 engineSetCertificateEntry(alias,
                         ((KeyStore.TrustedCertificateEntry) entry).getTrustedCertificate());
@@ -629,6 +773,7 @@ public final class AndroidKeyStore extends Provider {
         private String alias;
         private int bits;
         private SecureRandom random;
+        private AuthRequirement requirement;
 
         SecretKeyGenerator(String algorithm, int defaultBits) {
             this.algorithm = algorithm;
@@ -667,6 +812,11 @@ public final class AndroidKeyStore extends Provider {
             alias = spec.getKeystoreAlias();
             bits = size;
             this.random = random != null ? random : new SecureRandom();
+            // ADR 0099 phase 2: the spec's user-authentication requirement is recorded on
+            // the entry; the key is released only with a fresh token (AuthGate).
+            requirement = requirement(spec.isUserAuthenticationRequired(),
+                    spec.getUserAuthenticationValidityDurationSeconds(),
+                    spec.getUserAuthenticationParameters());
         }
 
         @Override
@@ -676,7 +826,8 @@ public final class AndroidKeyStore extends Provider {
             random.nextBytes(raw);
             SecretKey key = new SecretKeySpec(raw, algorithm);
             try {
-                Store.put(alias, new Entry(SECRET, key, new Certificate[0], new Date()));
+                Store.put(alias, new Entry(SECRET, key, new Certificate[0], new Date(),
+                        requirement));
             } catch (KeyStoreException e) {
                 throw new java.security.ProviderException("Failed to store " + alias, e);
             }
@@ -741,6 +892,7 @@ public final class AndroidKeyStore extends Provider {
         private Date notBefore;
         private Date notAfter;
         private SecureRandom random;
+        private AuthRequirement requirement;
 
         PairGenerator(String algorithm) {
             this.algorithm = algorithm;
@@ -767,6 +919,11 @@ public final class AndroidKeyStore extends Provider {
                 serial = spec.getCertificateSerialNumber();
                 notBefore = spec.getCertificateNotBefore();
                 notAfter = spec.getCertificateNotAfter();
+                // ADR 0099 phase 2: the spec's user-authentication requirement is recorded
+                // on the entry; the key is released only with a fresh token (AuthGate).
+                requirement = requirement(spec.isUserAuthenticationRequired(),
+                        spec.getUserAuthenticationValidityDurationSeconds(),
+                        spec.getUserAuthenticationParameters());
             } else if (params instanceof android.security.KeyPairGeneratorSpec) {
                 android.security.KeyPairGeneratorSpec spec =
                         (android.security.KeyPairGeneratorSpec) params;
@@ -810,7 +967,7 @@ public final class AndroidKeyStore extends Provider {
                 KeyPair pair = g.generateKeyPair();
                 Certificate cert = selfSigned(pair);
                 Store.put(alias, new Entry(PRIVATE, pair.getPrivate(), new Certificate[] {cert},
-                        new Date()));
+                        new Date(), requirement));
                 return pair;
             } catch (java.security.GeneralSecurityException | IOException e) {
                 throw new java.security.ProviderException("Failed to generate key pair " + alias, e);

@@ -912,6 +912,10 @@ jobs:
         if: matrix.group == 'java'
         run: python3 tools/test_auth_service_contracts.py --java-home "$JAVA_HOME"
 
+      - name: Keystore auth-token contracts (ADR 0099 phase 2)
+        if: matrix.group == 'java'
+        run: python3 tools/test_keystore_auth_tokens.py --java-home "$JAVA_HOME"
+
       - name: MediaDataSource adapter contracts with checked JNI and UBSan
         if: matrix.group == 'media'
         run: python3 tools/test_media_callback_adapter.py
