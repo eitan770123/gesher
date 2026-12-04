@@ -223,7 +223,7 @@ promises. Absent (c): nothing implements it.
 | `android.software.controls`, `.window_magnification`, `.wallet_location_based_suggestions`, `.device_lock`, `.cant_save_state` | c | no service |
 | `android.software.ipsec_tunnels`, `.ipsec_tunnel_migration` | c | IpSecManager tunnels |
 | `android.software.verified_boot`, `android.hardware.security.model.compatible`, `.securely_removes_users` | c | no verified boot chain or Android security model attestation |
-| `android.hardware.hardware_keystore`, `.strongbox_keystore`, `.keystore.*`, `.identity_credential*` | c | the AndroidKeyStore is software; a TPM-backed KeyMint would be needed |
+| `android.hardware.hardware_keystore`, `.strongbox_keystore`, `.keystore.*`, `.identity_credential*` | c | the AndroidKeyStore is software; its keys at rest are TPM-wrapped when the machine has a TPM (ADR 0099); a TPM-backed KeyMint would still be needed for attestation |
 | `android.hardware.biometrics.face`, `.biometrics.iris` | c | a face or iris sensor would need a Windows API that names the modality (Windows Hello's verifier does not) |
 | `android.hardware.usb.host`, `.usb.accessory` | c | UsbService has no host or device manager (docs/devices.md) |
 | `android.hardware.nfc*`, `.se.omapi.*` | c | no NFC service; Windows proximity / smart-card APIs could back parts |

@@ -262,6 +262,11 @@ authoring environment):
    TPM-protected key (KeyCredentialManager or the Passport KSP), auth tokens recorded
    on confirmation, `setUserAuthenticationRequired` enforced, `getLastAuthenticationTime`
    answered, `operationId` honoured. Only after that could a Strong claim be discussed.
+   Phase 1 done (ADR 0099): the keys at rest are wrapped by a TPM key through the
+   Platform Crypto Provider (chosen over the Passport KSP: a plain persisted RSA
+   key usable from synchronous native code), GKS2 format with backward-compatible
+   migration, no software fallback. Still open: auth tokens, `operationId`,
+   `setUserAuthenticationRequired` enforcement (phase 2).
 4. Biometric classes only if open question 2 finds a truthful signal.
 
 ## Open questions for maintainers

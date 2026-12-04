@@ -5,8 +5,6 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -66,9 +64,13 @@ import javax.security.auth.x500.X500Principal;
  * Cipher, Signature and Mac of the other providers use them. Key pairs get a self-signed
  * certificate from the spec's subject, serial and validity, as KeyMint gives them.
  *
- * <p>The keys of an app are in its data directory ({@value #FILE}), unencrypted: the
- * Windows user's profile protects them, nothing binds them to the hardware or to the
- * user's authentication. Authorizations in the spec (purposes, user authentication,
+ * <p>The keys of an app are in its data directory ({@value #FILE}). When the
+ * machine has a TPM, the file is GKS2 (ADR 0099): the GKS1 payload encrypted
+ * with a random AES-256 master key that only the TPM-held wrapping key can
+ * unwrap — Windows asks for Hello on every unwrap, once per process. Without
+ * a TPM the file stays GKS1, unencrypted, as before: the Windows user's
+ * profile protects it, nothing binds it to the hardware or to the user's
+ * authentication. Authorizations in the spec (purposes, user authentication,
  * StrongBox, attestation) are not enforced. Before the app's Application exists, keys
  * are kept in memory and written to the file once it does.
  */
@@ -140,6 +142,14 @@ public final class AndroidKeyStore extends Provider {
         private static File sFile;     // the file read, null before the app's data directory
         private static long sStamp;
         private static long sLength;
+        // ADR 0099: the unwrapped master key, or null when this machine cannot wrap
+        // keys. sMasterTried caches the answer for the process: a canceled Hello
+        // prompt leaves the keys unavailable until the process restarts.
+        private static SecretKey sMasterKey;
+        private static boolean sMasterTried;
+        // True once a GKS2 file was read or written: the file is never written back
+        // unencrypted, even when the TPM key disappears.
+        private static boolean sWrapped;
 
         private static File file() {
             try {
@@ -148,6 +158,92 @@ public final class AndroidKeyStore extends Provider {
                 return dir != null ? new File(dir, FILE) : null;
             } catch (RuntimeException e) {
                 return null;
+            }
+        }
+
+        private static String packageName() {
+            try {
+                android.app.Application app = android.app.ActivityThread.currentApplication();
+                return app != null ? app.getPackageName() : null;
+            } catch (RuntimeException e) {
+                return null;
+            }
+        }
+
+        /**
+         * The TPM-wrapped master key, or null when this machine cannot wrap keys.
+         * The wrapped key lives in {@link KeystoreWrap#WRAP_FILE} next to the store;
+         * when it is missing, a fresh master key is made and wrapped (which creates
+         * the app's TPM key). Unwrapping shows Windows' consent prompt once.
+         */
+        private static SecretKey masterKey(File dir, String pkg) {
+            if (sMasterTried) return sMasterKey;
+            sMasterTried = true;
+            try {
+                return masterKeyOrNull(dir, pkg);
+            } catch (RuntimeException e) {
+                // Best effort by design: a TPM surprise must never break the store.
+                log("cannot get the master key: " + e);
+                return null;
+            }
+        }
+
+        private static SecretKey masterKeyOrNull(File dir, String pkg) {
+            if (dir == null || pkg == null) return null;
+            com.gesher.server.WindowsKeyWrap wrap = com.gesher.server.WindowsKeyWrap.create();
+            if (wrap == null) {
+                log("no TPM wrapping key: the natives are not in this runtime");
+                return null;
+            }
+            File wrapFile = new File(dir, KeystoreWrap.WRAP_FILE);
+            byte[] wrapped = readWrapFile(wrapFile);
+            if (wrapped == null && wrapFile.exists()) return null;  // unreadable wrap file
+            if (wrapped == null) {
+                SecretKey fresh = KeystoreWrap.newMasterKey();
+                byte[] w = wrap.wrap(pkg, fresh.getEncoded());
+                if (w == null) {
+                    log("cannot wrap a new master key: the keys stay unencrypted");
+                    return null;
+                }
+                if (!writeWrapFile(wrapFile, w)) return null;
+                sMasterKey = fresh;
+                return sMasterKey;
+            }
+            byte[] raw = wrap.unwrap(pkg, wrapped);
+            if (raw == null || raw.length != KeystoreWrap.MASTER_KEY_BYTES) {
+                log("cannot unwrap the master key: the stored keys are not used");
+                return null;
+            }
+            sMasterKey = KeystoreWrap.masterKeyFromBytes(raw);
+            return sMasterKey;
+        }
+
+        private static byte[] readWrapFile(File f) {
+            if (!f.exists()) return null;
+            try {
+                byte[] bytes = java.nio.file.Files.readAllBytes(f.toPath());
+                return KeystoreWrap.decodeWrapFile(bytes);
+            } catch (IOException e) {
+                log("cannot read " + f + ": " + e);
+                return null;
+            }
+        }
+
+        private static boolean writeWrapFile(File f, byte[] wrapped) {
+            File tmp = new File(f.getPath() + ".tmp");
+            try {
+                java.nio.file.Files.write(tmp.toPath(), KeystoreWrap.encodeWrapFile(wrapped));
+                try {
+                    java.nio.file.Files.move(tmp.toPath(), f.toPath(),
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                } catch (IOException | RuntimeException e) {
+                    if (!f.delete() && f.exists()) throw e;
+                    if (!tmp.renameTo(f)) throw new IOException("cannot rename " + tmp);
+                }
+                return true;
+            } catch (IOException e) {
+                log("cannot write " + f + ": " + e);
+                return false;
             }
         }
 
@@ -201,9 +297,10 @@ public final class AndroidKeyStore extends Provider {
         private static Map<String, Entry> read(File f) {
             Map<String, Entry> out = new LinkedHashMap<>();
             if (!f.exists()) return out;
-            try (DataInputStream in = new DataInputStream(new java.io.BufferedInputStream(
-                    new FileInputStream(f)))) {
-                if (in.readInt() != MAGIC) throw new IOException("not a Gesher key store");
+            try {
+                byte[] body = readBody(f);
+                if (body == null) return out;
+                DataInputStream in = new DataInputStream(new ByteArrayInputStream(body));
                 int n = in.readInt();
                 CertificateFactory x509 = null;
                 for (int i = 0; i < n; i++) {
@@ -232,26 +329,80 @@ public final class AndroidKeyStore extends Provider {
             return out;
         }
 
+        /**
+         * The GKS1 body: a GKS1 file's own bytes, or a GKS2 file's payload
+         * decrypted with the master key. Null when the file cannot be used
+         * (the reason is logged): an unknown magic throws, a GKS2 file whose
+         * master key cannot be unwrapped returns null.
+         */
+        private static byte[] readBody(File f) throws IOException {
+            byte[] all = java.nio.file.Files.readAllBytes(f.toPath());
+            if (all.length < 4) throw new IOException("short key store");
+            int magic = ((all[0] & 0xff) << 24) | ((all[1] & 0xff) << 16)
+                    | ((all[2] & 0xff) << 8) | (all[3] & 0xff);
+            if (magic == MAGIC) {
+                return java.util.Arrays.copyOfRange(all, 4, all.length);
+            }
+            if (magic == KeystoreWrap.MAGIC_GKS2) {
+                sWrapped = true;
+                SecretKey master = masterKey(f.getParentFile(), packageName());
+                if (master == null) return null;
+                try {
+                    return KeystoreWrap.decrypt(all, master);
+                } catch (java.security.GeneralSecurityException e) {
+                    log("cannot decrypt " + f + ": " + e);
+                    return null;
+                }
+            }
+            throw new IOException("not a Gesher key store");
+        }
+
         private static void write() {
             if (sFile == null) return;
+            // The GKS1 body first (the entry encoding is unchanged), then the
+            // file's bytes: GKS2 when the TPM key is there, GKS1 when this
+            // machine cannot wrap keys. A GKS2 file is never written back
+            // unencrypted when its master key is unavailable.
+            byte[] file;
+            try {
+                ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                DataOutputStream out = new DataOutputStream(bytes);
+                out.writeInt(sEntries.size());
+                for (Map.Entry<String, Entry> e : sEntries.entrySet()) {
+                    Entry entry = e.getValue();
+                    out.writeUTF(e.getKey());
+                    out.writeByte(entry.kind);
+                    out.writeLong(entry.created.getTime());
+                    out.writeUTF(entry.key != null ? entry.key.getAlgorithm() : "");
+                    byte[][] parts = encode(entry);
+                    writeBytes(out, parts[0]);
+                    out.writeInt(parts.length - 1);
+                    for (int i = 1; i < parts.length; i++) writeBytes(out, parts[i]);
+                }
+                out.flush();
+                byte[] body = bytes.toByteArray();
+                SecretKey master = masterKey(sFile.getParentFile(), packageName());
+                if (master != null) {
+                    file = KeystoreWrap.encrypt(body, master);
+                    sWrapped = true;
+                } else if (sWrapped) {
+                    log("the TPM key is unavailable: the keys stay in memory");
+                    return;
+                } else {
+                    ByteArrayOutputStream withMagic = new ByteArrayOutputStream(4 + body.length);
+                    DataOutputStream magic = new DataOutputStream(withMagic);
+                    magic.writeInt(MAGIC);
+                    magic.write(body);
+                    magic.flush();
+                    file = withMagic.toByteArray();
+                }
+            } catch (IOException | KeyStoreException | java.security.GeneralSecurityException e) {
+                log("cannot write " + sFile + ", the keys stay in memory: " + e);
+                return;
+            }
             File tmp = new File(sFile.getPath() + ".tmp");
             try {
-                try (DataOutputStream out = new DataOutputStream(new java.io.BufferedOutputStream(
-                        new FileOutputStream(tmp)))) {
-                    out.writeInt(MAGIC);
-                    out.writeInt(sEntries.size());
-                    for (Map.Entry<String, Entry> e : sEntries.entrySet()) {
-                        Entry entry = e.getValue();
-                        out.writeUTF(e.getKey());
-                        out.writeByte(entry.kind);
-                        out.writeLong(entry.created.getTime());
-                        out.writeUTF(entry.key != null ? entry.key.getAlgorithm() : "");
-                        byte[][] parts = encode(entry);
-                        writeBytes(out, parts[0]);
-                        out.writeInt(parts.length - 1);
-                        for (int i = 1; i < parts.length; i++) writeBytes(out, parts[i]);
-                    }
-                }
+                java.nio.file.Files.write(tmp.toPath(), file);
                 try {
                     java.nio.file.Files.move(tmp.toPath(), sFile.toPath(),
                             java.nio.file.StandardCopyOption.REPLACE_EXISTING);
@@ -260,7 +411,7 @@ public final class AndroidKeyStore extends Provider {
                     if (!tmp.renameTo(sFile)) throw new IOException("cannot rename " + tmp);
                 }
                 stamp();
-            } catch (IOException | KeyStoreException e) {
+            } catch (IOException e) {
                 log("cannot write " + sFile + ", the keys stay in memory: " + e);
             }
         }
