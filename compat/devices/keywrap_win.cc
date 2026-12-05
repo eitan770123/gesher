@@ -147,12 +147,17 @@ NCRYPT_PROV_HANDLE OpenProvider(const Api* api, HRESULT* hr) {
   return provider;
 }
 
-// True when the key really lives in hardware (the TPM), not in software.
-bool IsHardware(const Api* api, NCRYPT_KEY_HANDLE key, HRESULT* hr) {
+// True when the provider really lives in hardware (the TPM), not in software.
+// NCRYPT_IMPL_TYPE_PROPERTY ("Impl Type") is a provider property: it is queried
+// on the provider handle, not on a key handle. Querying it on a key returns
+// NTE_NOT_SUPPORTED (0x80090029) on the Platform Crypto Provider, which made
+// every wrap fail with kNotHardware on TPM-ready machines.
+bool IsHardware(const Api* api, NCRYPT_PROV_HANDLE provider, HRESULT* hr) {
   DWORD impl = 0;
   DWORD size = 0;
   SECURITY_STATUS status =
-      api->GetProperty(key, L"Impl Type", reinterpret_cast<PBYTE>(&impl), sizeof(impl), &size, 0);
+      api->GetProperty(provider, L"Impl Type", reinterpret_cast<PBYTE>(&impl), sizeof(impl),
+                       &size, 0);
   if (status != ERROR_SUCCESS) {
     Log("NCryptGetProperty(Impl Type)", status);
     *hr = status;
@@ -242,7 +247,7 @@ NCRYPT_KEY_HANDLE OpenExistingKey(const Api* api, NCRYPT_PROV_HANDLE provider,
     if (*status != Status::kNoKey) Log("NCryptOpenKey", result);
     return 0;
   }
-  if (!IsHardware(api, key, hr)) {
+  if (!IsHardware(api, provider, hr)) {
     api->FreeObject(key);
     *status = Status::kNotHardware;
     return 0;
@@ -339,7 +344,7 @@ Status EnsureKey(const wchar_t* keyName, HRESULT* hr) {
       ok = false;
     }
   }
-  if (ok && !IsHardware(api, key, hr)) {
+  if (ok && !IsHardware(api, provider, hr)) {
     api->DeleteKey(key, 0);
     api->FreeObject(key);
     api->FreeObject(provider);
