@@ -87,6 +87,10 @@ final class AuthServiceHost implements AuthService.Host {
             SystemServer.log("auth: TPM status not available: " + e);
         }
         mTpmAvailable = available;
+        // Diagnostic (2026-12-06): the TPM answer decides the fingerprint
+        // strength (STRONG/WEAK) and is cached for the process lifetime — log
+        // it the one time it is computed.
+        SystemServer.log("auth: TPM available: " + available);
         return available;
     }
 

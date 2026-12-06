@@ -18,7 +18,8 @@ package com.gesher.server;
  *
  * <p>Public (not package-private like {@code WindowsHello}) because the
  * AndroidKeyStore provider runs in app processes, in another package.
- * No JNI callbacks: wrap and unwrap return, once, with the bytes or null.
+ * No JNI callbacks: wrap and unwrap return, once, with the bytes or null;
+ * keyStatus returns one of the status codes above.
  */
 public final class WindowsKeyWrap {
     /** The machine can wrap keys (a TPM key exists or can be created). */
@@ -69,9 +70,25 @@ public final class WindowsKeyWrap {
         return nativeUnwrap(packageName, wrapped, hr);
     }
 
+    /**
+     * Whether the app's TPM wrapping key exists, without creating it and
+     * without prompting: {@link #READY} when it exists and is hardware-backed,
+     * {@link #NO_KEY} when no key by this name exists, {@link #NOT_HARDWARE},
+     * {@link #NO_PROVIDER} or {@link #ERROR} otherwise. The keystore uses it
+     * to tell a wrapping key that is gone (its store is orphaned and must be
+     * reset) from a transient unwrap failure (the store stays, failing closed).
+     */
+    public int keyStatus(String packageName) {
+        if (packageName == null) return ERROR;
+        int[] hr = new int[1];
+        return nativeKeyStatus(packageName, hr);
+    }
+
     private static native int nativeStatus(int[] hr);
 
     private static native byte[] nativeWrap(String packageName, byte[] plain, int[] hr);
 
     private static native byte[] nativeUnwrap(String packageName, byte[] wrapped, int[] hr);
+
+    private static native int nativeKeyStatus(String packageName, int[] hr);
 }
