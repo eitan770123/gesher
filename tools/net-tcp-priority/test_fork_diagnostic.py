@@ -181,6 +181,42 @@ class ContextTest(unittest.TestCase):
                               dict(run, repository=copy.deepcopy(other), head_repository=copy.deepcopy(other)),
                               sha, 'compile')
 
+    def test_standalone_pushes_to_branches_and_release_tags_are_accepted(self):
+        # The standalone copy builds its own releases: a push to a branch or
+        # to a vX.Y.Z tag carries the same diagnostic evidence as a manual
+        # dispatch. Other tags and other events do not.
+        sha = 'a' * 40
+        repository = dict(id=1475901050, full_name='eitan770123/gesher', fork=False)
+
+        def attempt(event_name, ref, head_branch):
+            env = dict(GITHUB_ACTIONS='true', GITHUB_JOB='compile', GITHUB_SHA=sha,
+                       GITHUB_WORKFLOW_SHA=sha, GITHUB_REPOSITORY=repository['full_name'],
+                       GITHUB_REPOSITORY_ID=str(repository['id']), GITHUB_RUN_ID='45054400000',
+                       GITHUB_RUN_ATTEMPT='1', GITHUB_EVENT_NAME=event_name,
+                       GITHUB_REF=ref, GITHUB_WORKFLOW='ci',
+                       GITHUB_WORKFLOW_REF=repository['full_name'] + '/.github/workflows/ci.yml@' + ref,
+                       GESHER_COHERENT_TCP_AUTHORIZED_SOURCE=sha,
+                       GESHER_COHERENT_TCP_POLICY_REF=repository['full_name'] + '/.github/workflows/ci.yml@' + sha,
+                       TCP_SUPPLIER_ROLE='selected-minimum')
+            run = dict(id=45054400000, run_attempt=1, head_sha=sha, event=event_name,
+                       repository=copy.deepcopy(repository), head_repository=copy.deepcopy(repository),
+                       name='ci', path='.github/workflows/ci.yml', head_branch=head_branch)
+            return identity.validate(env, dict(repository=copy.deepcopy(repository)), repository, run, sha, 'compile')
+
+        for ref, head in [('refs/heads/main', 'main'), ('refs/tags/v0.2.1', 'v0.2.1')]:
+            wanted = attempt('push', ref, head)
+            self.assertEqual((wanted['event'], wanted['ref']), ('push', ref))
+            self.assertFalse(wanted['canonical_authority'])
+            identity.check_descriptor(wanted)
+        for event_name, ref, head in [
+            ('push', 'refs/tags/v0.2.1-rc1', 'v0.2.1-rc1'), ('push', 'refs/tags/test', 'test'),
+            ('push', 'refs/tags/v0.2.1', 'main'), ('push', 'refs/heads/', ''),
+            ('workflow_dispatch', 'refs/tags/v0.2.1', 'v0.2.1'),
+            ('pull_request', 'refs/heads/main', 'main'), ('pull_request_target', 'refs/heads/main', 'main'),
+        ]:
+            with self.subTest(event=event_name, ref=ref, head=head), self.assertRaises(RuntimeError):
+                attempt(event_name, ref, head)
+
     def test_every_missing_or_wrong_environment_identity_rejected(self):
         env, event, repo, run = fixture()
         for key in env:

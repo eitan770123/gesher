@@ -72,6 +72,38 @@ class ForkDiagnosticContextTest(unittest.TestCase):
                           run=dict(run, repository=copy.deepcopy(other), head_repository=copy.deepcopy(other)),
                           producer=True)
 
+    def test_standalone_pushes_to_branches_and_release_tags_are_accepted(self):
+        # The standalone copy builds its own releases: a push to a branch or
+        # to a vX.Y.Z tag carries the same diagnostic evidence as a manual
+        # dispatch. Other tags, other events and other repositories do not.
+        repository = {'id': 1475901050, 'full_name': 'eitan770123/gesher', 'fork': False}
+        event = {'repository': copy.deepcopy(repository)}
+
+        def attempt(event_name, ref, head_branch, repo=repository):
+            env = dict(self.env, GITHUB_REPOSITORY=repo['full_name'], GITHUB_REPOSITORY_ID=str(repo['id']),
+                       GITHUB_EVENT_NAME=event_name, GITHUB_REF=ref,
+                       GITHUB_WORKFLOW_REF=repo['full_name'] + '/.github/workflows/ci.yml@' + ref)
+            run = dict(self.run, event=event_name, head_branch=head_branch,
+                       repository=copy.deepcopy(repo), head_repository=copy.deepcopy(repo))
+            return self.validate(env=env, event={'repository': copy.deepcopy(repo)}, repository=repo,
+                                 run=run, producer=True)
+
+        for ref, head in [('refs/heads/main', 'main'), ('refs/tags/v0.2.1', 'v0.2.1')]:
+            value = attempt('push', ref, head)
+            self.assertEqual((value['event'], value['ref']), ('push', ref))
+            self.assertIs(value['canonical_authority'], False)
+        for event_name, ref, head in [
+            ('push', 'refs/tags/v0.2.1-rc1', 'v0.2.1-rc1'), ('push', 'refs/tags/test', 'test'),
+            ('push', 'refs/tags/v0.2.1', 'main'), ('push', 'refs/heads/', ''),
+            ('workflow_dispatch', 'refs/tags/v0.2.1', 'v0.2.1'),
+            ('pull_request', 'refs/heads/main', 'main'), ('pull_request_target', 'refs/heads/main', 'main'),
+        ]:
+            with self.subTest(event=event_name, ref=ref, head=head), self.assertRaises(RuntimeError):
+                attempt(event_name, ref, head)
+        # A genuine fork still needs a manual dispatch.
+        with self.assertRaisesRegex(RuntimeError, 'require manual dispatch'):
+            attempt('push', 'refs/heads/main', 'main', repo=self.repo)
+
     def test_another_genuine_fork_is_dynamic_not_an_owner_allowlist(self):
         repository = copy.deepcopy(self.repo)
         repository.update(id=17, full_name='another-owner/another-name')

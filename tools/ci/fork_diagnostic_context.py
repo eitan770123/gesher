@@ -40,6 +40,17 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
+RELEASE_TAG = re.compile(r'refs/tags/(v(?:0|[1-9][0-9]{0,4})\.(?:0|[1-9][0-9]{0,4})\.(?:0|[1-9][0-9]{0,4}))')
+
+
+def ref_name(ref, release_tags):
+    """The branch name of a branch ref, or the tag of a release tag where those are allowed."""
+    if ref.startswith('refs/heads/') and len(ref) > len('refs/heads/'):
+        return ref[len('refs/heads/'):]
+    match = RELEASE_TAG.fullmatch(ref) if release_tags else None
+    return match.group(1) if match else None
+
+
 def envelope(env, checkout, *, producer=False):
     require(env.get('GITHUB_ACTIONS') == 'true', 'Fork diagnostics require Actions')
     require(all(isinstance(env.get(key), str) and env[key] for key in ENV_FIELDS.values()),
@@ -56,8 +67,14 @@ def envelope(env, checkout, *, producer=False):
     require(re.fullmatch(r'[0-9a-f]{40}', value['source']) is not None and
             checkout == value['source'] == value['workflow_sha'],
             'Fork checkout/workflow source mismatch')
-    require(value['event'] == 'workflow_dispatch', 'Fork DNS diagnostics require manual dispatch')
-    require(value['ref'].startswith('refs/heads/') and len(value['ref']) > len('refs/heads/'),
+    # The standalone copy has no canonical repository to build its releases,
+    # so its own pushes (the main branch and vX.Y.Z release tags) run the same
+    # diagnostic evidence a manual dispatch does. Every other repository
+    # still needs a manual dispatch on a branch.
+    standalone = repo == STANDALONE_REPOSITORY and repo_id == STANDALONE_REPOSITORY_ID
+    require(value['event'] == 'workflow_dispatch' or (standalone and value['event'] == 'push'),
+            'Fork DNS diagnostics require manual dispatch')
+    require(ref_name(value['ref'], standalone and value['event'] == 'push') is not None,
             'Fork DNS diagnostics require a branch ref')
     path = WORKFLOWS.get(value['workflow'])
     require(path is not None and value['workflow_ref'] == repo + '/' + path + '@' + value['ref'],
@@ -93,7 +110,7 @@ def validate(env, event, repository, run, checkout, *, producer=False):
                       value['repository_id'], value['repository'], value['workflow']),
             'Fork API run/source/attempt/repository mismatch')
     require(run.get('event') == value['event'] and
-            run.get('head_branch') == value['ref'][len('refs/heads/'):] and
+            run.get('head_branch') == ref_name(value['ref'], standalone and value['event'] == 'push') and
             run.get('path') == WORKFLOWS[value['workflow']] and
             run.get('head_repository', {}).get('full_name') == value['repository'],
             'Fork API event/branch/workflow/head repository mismatch')

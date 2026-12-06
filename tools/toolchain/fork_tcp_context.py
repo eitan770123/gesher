@@ -40,6 +40,17 @@ def require(value, message):
         raise RuntimeError(message)
 
 
+RELEASE_TAG = re.compile(r'refs/tags/(v(?:0|[1-9][0-9]{0,4})\.(?:0|[1-9][0-9]{0,4})\.(?:0|[1-9][0-9]{0,4}))')
+
+
+def ref_name(ref, release_tags):
+    """The branch name of a branch ref, or the tag of a release tag where those are allowed."""
+    if ref.startswith('refs/heads/') and len(ref) > len('refs/heads/'):
+        return ref[len('refs/heads/'):]
+    match = RELEASE_TAG.fullmatch(ref) if release_tags else None
+    return match.group(1) if match else None
+
+
 def envelope(env, checkout, job):
     require(job in JOBS and env.get('GITHUB_JOB') == job, 'Wrong fork TCP job')
     require(env.get('GITHUB_ACTIONS') == 'true', 'Fork TCP diagnostics require Actions')
@@ -58,9 +69,16 @@ def envelope(env, checkout, job):
     require(re.fullmatch(r'[0-9a-f]{40}', source) is not None and
             checkout == source == env['GITHUB_WORKFLOW_SHA'] == env['GESHER_COHERENT_TCP_AUTHORIZED_SOURCE'],
             'Fork TCP checkout/workflow/authorized source differs')
-    require(env['GITHUB_EVENT_NAME'] == 'workflow_dispatch', 'Fork TCP requires manual dispatch')
+    # The standalone copy has no canonical repository to build its releases,
+    # so its own pushes (the main branch and vX.Y.Z release tags) run the same
+    # diagnostic evidence a manual dispatch does. Every other repository
+    # still needs a manual dispatch on a branch.
+    pushed = (repo == STANDALONE_REPOSITORY and
+              context['GITHUB_REPOSITORY_ID'] == STANDALONE_REPOSITORY_ID and
+              env['GITHUB_EVENT_NAME'] == 'push')
+    require(env['GITHUB_EVENT_NAME'] == 'workflow_dispatch' or pushed, 'Fork TCP requires manual dispatch')
     ref = env['GITHUB_REF']
-    require(ref.startswith('refs/heads/') and len(ref) > len('refs/heads/'), 'Fork TCP requires a branch')
+    require(ref_name(ref, pushed) is not None, 'Fork TCP requires a branch')
     require(env['GITHUB_WORKFLOW'] == WORKFLOW and
             env['GITHUB_WORKFLOW_REF'] == repo + '/' + WORKFLOW_PATH + '@' + ref and
             env['GESHER_COHERENT_TCP_POLICY_REF'] == repo + '/' + WORKFLOW_PATH + '@' + source,
@@ -106,7 +124,7 @@ def validate(env, event, repository, run, checkout, job):
                       context['GITHUB_REPOSITORY_ID'], context['GITHUB_REPOSITORY_ID'],
                       context['GITHUB_REPOSITORY'], WORKFLOW), 'Fork TCP API run identity differs')
     require(run.get('event') == value['event'] and run.get('path') == WORKFLOW_PATH and
-            run.get('head_branch') == value['ref'][len('refs/heads/'):] and
+            run.get('head_branch') == ref_name(value['ref'], standalone and value['event'] == 'push') and
             run.get('head_repository', {}).get('full_name') == context['GITHUB_REPOSITORY'],
             'Fork TCP API event/workflow/branch/head repository differs')
     return value
