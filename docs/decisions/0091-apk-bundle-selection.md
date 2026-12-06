@@ -1,7 +1,9 @@
 # 0091: Which APKs of a bundle an install takes
 
 Status: proposed, 2026-11-24 (see docs/installer.md, "The Gesher device and
-(un)installing")
+(un)installing"); amended 2026-12-03: ABI config splits of a toc-less archive
+are filtered to the device's best ABI, with a temporary arm64-v8a exception
+for Discount Bank until upstream #777 is imported
 
 ## Context
 
@@ -48,10 +50,22 @@ an XAPK lists its APKs in `manifest.json`.
    package manager accepts (`adb install-multiple` with every split), and
    resources choose among them at run time.
 4. **An XAPK's `manifest.json` names its APKs**; other archives without `toc.pb`
-   install every `.apk` they hold.
+   install every `.apk` they hold except the ABI config splits other than the
+   device's best: `base.apk` and the density and language splits are all
+   installed, but of `split_config.<abi>.apk` only the split for the ABI Gesher
+   prefers (x86_64, then arm64-v8a) is installed, so an app is never installed
+   with two ABIs' native code at once. The split's ABI is read from its file
+   name (`config.<abi>`), which names the same split its manifest names.
 5. **Installed files are named from their manifests**, `base.apk` and
    `split_<split name>.apk`, as `PackageInstallerSession` names them, whatever
    the archive called them.
+6. **Temporary exception: Discount Bank (`com.ideomobile.discount`) installs
+   its arm64-v8a split instead of x86_64**, because its x86_64 native code
+   crashes at startup (upstream issue #510; upstream fix #777, "code encrypted
+   in place on x86_64", is not imported yet). Filtering alone would still pick
+   x86_64, so the installer swaps the staged x86_64 splits for the arm64-v8a
+   ones the archive also holds, and changes nothing when the archive has no
+   arm64-v8a split. Remove this exception when #777 is imported.
 6. **What is not an APK is reported, not invented.** Expansion files are logged
    as not installed; an encrypted APKM is refused with a message saying so.
    A `manifest.json` that starts with a UTF-8 byte order mark is read as the
@@ -70,6 +84,9 @@ an XAPK lists its APKs in `manifest.json`.
 - An app that needs its OBB files does not find them in `Android/obb/<package>/`
   until something places them there; doing so belongs to Gesher's
   shared-storage ownership, not to the package install.
+- A toc-less archive with several ABI splits installs one ABI only, so the
+  package never runs as an ABI whose code the device cannot run; an app with
+  native code only for another ABI is still refused with NO_MATCHING_ABIS.
 - Bundles installed before this change by other file names get the manifest
   names on their next install, which then counts as an update.
 
@@ -82,3 +99,4 @@ an XAPK lists its APKs in `manifest.json`.
 - **Only the device's density and language splits**, as `install-apks` does:
   the app would lose its strings or best drawables after a change of display or
   language, with no way to fetch them.
+

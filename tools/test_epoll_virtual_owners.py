@@ -11,6 +11,7 @@ the unchanged production baseline with the same corpus and close-work counter.
 import argparse
 import hashlib
 import os
+import resource
 from pathlib import Path
 import re
 import shlex
@@ -26,7 +27,22 @@ def replace_once(text, old, new):
     return text.replace(old, new)
 
 
+def _raise_fd_limit():
+    # measure_owner_close_work() opens 256 epolls + 4096 eventfds at once
+    # (4352 descriptors). On a machine whose soft RLIMIT_NOFILE is lower,
+    # the production-host setup check fails for purely environmental reasons.
+    # Best effort only: raise the soft limit towards the hard limit, never fail.
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        want = max(soft, 8192)
+        if want > soft:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (min(want, hard), hard))
+    except (ValueError, OSError):
+        pass
+
+
 def main():
+    _raise_fd_limit()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source-ref')
     parser.add_argument('--sanitize', action='store_true')

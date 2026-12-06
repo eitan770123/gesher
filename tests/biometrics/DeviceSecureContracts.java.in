@@ -1,0 +1,71 @@
+/* Copyright (C) 2026 The Gesher Authors. SPDX-License-Identifier: Apache-2.0 */
+// Host contracts for com.gesher.server.DeviceCredential (ADR 0091, phase 2).
+// The production DeviceCredential and WindowsHelloBackend are inserted unchanged
+// apart from their package, imports and public class visibility; everything else
+// here is a test double. The decision under test is the one every "is the device
+// secure" surface reads: TrustService.isDeviceSecure, WindowManagerService's
+// isKeyguardSecure and the FEATURE_SECURE_LOCK_SCREEN declaration all call
+// DeviceCredential.isSecure, so a wrong answer here would ship everywhere.
+import java.util.*;
+
+public final class DeviceSecureContracts {
+    private static int failures, checks;
+
+    static void check(boolean condition, String description) {
+        checks++;
+        System.out.println((condition ? "PASS " : "FAIL ") + description);
+        if (!condition) failures++;
+    }
+
+    static final class FakeBackend implements WindowsHelloBackend {
+        final int availability;
+
+        FakeBackend(int availability) {
+            this.availability = availability;
+        }
+
+        public int availability() {
+            return availability;
+        }
+
+        public Verification verify(Request request, Completion completion) {
+            throw new UnsupportedOperationException("DeviceSecureContracts never verifies");
+        }
+    }
+
+    public static void main(String[] args) {
+        // Windows' own values (UserConsentVerifierAvailability).
+        check(WindowsHelloBackend.AVAILABLE == 0, "AVAILABLE is 0");
+        check(WindowsHelloBackend.NOT_CONFIGURED_FOR_USER == 2, "NOT_CONFIGURED_FOR_USER is 2");
+
+        // No backend (host tests, old builds): not secure, as before.
+        check(!DeviceCredential.isSecure(null), "no backend: not secure");
+        // No Hello credential the user could confirm: not secure.
+        check(!DeviceCredential.isSecure(new FakeBackend(WindowsHelloBackend.NOT_CONFIGURED_FOR_USER)),
+                "Hello not configured: not secure");
+        check(!DeviceCredential.isSecure(new FakeBackend(WindowsHelloBackend.DEVICE_NOT_PRESENT)),
+                "no Hello device: not secure");
+        check(!DeviceCredential.isSecure(new FakeBackend(WindowsHelloBackend.DISABLED_BY_POLICY)),
+                "Hello disabled by policy: not secure");
+        // A busy verifier cannot confirm right now: fail-closed, only until Windows
+        // answers Available again.
+        check(!DeviceCredential.isSecure(new FakeBackend(WindowsHelloBackend.DEVICE_BUSY)),
+                "Hello busy: not secure (fail-closed)");
+        // A backend that failed: not secure.
+        check(!DeviceCredential.isSecure(new FakeBackend(WindowsHelloBackend.FAILED)),
+                "backend failed: not secure");
+        // The one secure answer: Windows Hello is configured for the user.
+        check(DeviceCredential.isSecure(new FakeBackend(WindowsHelloBackend.AVAILABLE)),
+                "Hello available: secure");
+
+        if (failures > 0) {
+            System.out.println(failures + " FAILURES out of " + checks + " checks");
+            System.exit(1);
+        }
+        System.out.println(checks + " checks passed");
+    }
+
+    // PRODUCTION_BACKEND
+
+    // PRODUCTION_DECISION
+}

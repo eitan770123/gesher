@@ -46,6 +46,32 @@ class ForkDiagnosticContextTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.validate(env=consumer, producer=True)
 
+    def test_standalone_eitan770123_repository_is_accepted_without_fork_source(self):
+        # Explicit owner-approved exception (2026-12-03): eitan770123/gesher
+        # is a standalone private copy, not a fork, and the canonical
+        # upstream is unreachable. Only this exact repository/id is
+        # accepted without a fork source.
+        repository = {'id': 1475901050, 'full_name': 'eitan770123/gesher', 'fork': False}
+        event = {'repository': copy.deepcopy(repository)}
+        env = dict(self.env, GITHUB_REPOSITORY=repository['full_name'],
+                   GITHUB_REPOSITORY_ID=str(repository['id']),
+                   GITHUB_WORKFLOW_REF=repository['full_name'] + '/.github/workflows/ci.yml@refs/heads/diagnostic/test')
+        run = dict(self.run, repository=copy.deepcopy(repository),
+                   head_repository=copy.deepcopy(repository))
+        value = self.validate(env=env, event=event, repository=repository, run=run, producer=True)
+        self.assertEqual(value['repository'], 'eitan770123/gesher')
+        self.assertEqual(value['repository_id'], '1475901050')
+        self.assertIs(value['canonical_authority'], False)
+        # The exception is narrow: any other non-fork repository still fails.
+        other = {'id': 999, 'full_name': 'someone/else', 'fork': False}
+        with self.assertRaises(RuntimeError):
+            self.validate(env=dict(env, GITHUB_REPOSITORY=other['full_name'],
+                                   GITHUB_REPOSITORY_ID=str(other['id']),
+                                   GITHUB_WORKFLOW_REF=other['full_name'] + '/.github/workflows/ci.yml@refs/heads/diagnostic/test'),
+                          event={'repository': copy.deepcopy(other)}, repository=copy.deepcopy(other),
+                          run=dict(run, repository=copy.deepcopy(other), head_repository=copy.deepcopy(other)),
+                          producer=True)
+
     def test_another_genuine_fork_is_dynamic_not_an_owner_allowlist(self):
         repository = copy.deepcopy(self.repo)
         repository.update(id=17, full_name='another-owner/another-name')

@@ -1279,6 +1279,17 @@ public final class PackageManagerService extends IPackageManager.Default {
         } catch (LinkageError e) {
             // No runtime natives (a host JVM loading the class): no hardware to report.
         }
+        // A fingerprint reader the Windows Biometric Framework uses (ADR 0098), enrolled or
+        // not: AuthService's Class 2 sensor. WindowsFingerprint.create is null without natives.
+        WindowsFingerprint reader = WindowsFingerprint.create();
+        addFingerprintFeature(FEATURES, reader == null ? WindowsFingerprintBackend.NO_HARDWARE
+                : reader.availability());
+        // A secure lock screen (ADR 0091 phase 2): the device credential is the signed-in
+        // Windows user's Hello credential, the same answer TrustService and the window
+        // manager read. WindowsHello.create is null without natives, as above.
+        WindowsHello hello = WindowsHello.create();
+        addSecureLockScreenFeature(FEATURES, hello == null
+                ? WindowsHelloBackend.NOT_CONFIGURED_FOR_USER : hello.availability());
         // Telephony only with a cellular modem Windows reported at boot (docs/telephony.md).
         TelephonyService.addTelephonyFeatures(FEATURES, TelephonyService.bootSnapshot());
         // WLAN census bounded to 5 s: a timeout, no wlanapi, a stopped WLAN service or no adapter
@@ -1286,6 +1297,33 @@ public final class PackageManagerService extends IPackageManager.Default {
         addWifiFeature(FEATURES, com.gesher.net.WindowsWifi.hardware());
         // ro.opengles.version, set before app processes start (they may read it).
         glEsVersion();
+    }
+
+    /**
+     * FEATURE_FINGERPRINT when Windows has a fingerprint reader the Windows Biometric
+     * Framework can use (ADR 0098). As on Android, it names the hardware, so it is there
+     * before the user enrolls a finger; it is not there when the reader cannot be queried.
+     */
+    static void addFingerprintFeature(
+            android.util.ArrayMap<String, android.content.pm.FeatureInfo> features, int availability) {
+        if (availability == WindowsFingerprintBackend.AVAILABLE
+                || availability == WindowsFingerprintBackend.NOT_ENROLLED) {
+            addFeature(features, PackageManager.FEATURE_FINGERPRINT);
+        }
+    }
+
+    /**
+     * FEATURE_SECURE_LOCK_SCREEN when Windows Hello is configured for the signed-in user
+     * (ADR 0091 phase 2): KeyguardManager.isDeviceSecure() says so too, from the same
+     * backend answer, so the feature and the API cannot disagree. Without a Hello
+     * credential there is no lock screen to secure, as on a phone without one.
+     */
+    static void addSecureLockScreenFeature(
+            android.util.ArrayMap<String, android.content.pm.FeatureInfo> features,
+            int availability) {
+        if (availability == WindowsHelloBackend.AVAILABLE) {
+            addFeature(features, PackageManager.FEATURE_SECURE_LOCK_SCREEN);
+        }
     }
 
     /**

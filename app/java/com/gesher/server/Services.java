@@ -121,7 +121,12 @@ public final class Services {
                 StandIn.of(IActivityTaskManager.class, atm).asBinder());
         AlertWindowPolicy alerts = new AlertWindowPolicy(pm, atm);
         services.put(AlertWindowPolicy.NAME, alerts);
-        WindowManagerService wm = new WindowManagerService();
+        // The device credential (ADR 0091 phase 2): one Windows Hello backend for the
+        // whole system server, so trust, the window manager and auth read the same
+        // availability answer and cannot disagree about whether the device is secure.
+        WindowsHelloBackend hello = WindowsHello.create();
+        atm.setDeviceCredentialBackend(hello);
+        WindowManagerService wm = new WindowManagerService(hello);
         services.put(Context.WINDOW_SERVICE,
                 StandIn.of(IWindowManager.class, wm).asBinder());
         services.put(Context.DISPLAY_SERVICE,
@@ -359,16 +364,18 @@ public final class Services {
                 new CredentialManagerService(new CredentialManagerHost(am, pm),
                         WindowsWebAuthn.create(), new AssetLinks.Https())).asBinder());
         StandIn<android.app.trust.ITrustManager> trust = StandIn.of(
-                android.app.trust.ITrustManager.class, new DeviceServices.TrustService());
+                android.app.trust.ITrustManager.class, new DeviceServices.TrustService(hello));
         services.put(Context.TRUST_SERVICE, trust.asBinder());
         // auth: BiometricManager and BiometricPrompt (ADR 0091). AOSP registers it on every
-        // device; no biometric sensor, the device credential as trust reports it. A
-        // credential is confirmed by Windows Hello (WindowsHello, null without its natives);
-        // while trust reports no secure device, no prompt reaches it.
+        // device. The one biometric sensor is the PC's fingerprint reader, Class 2, through
+        // the Windows Biometric Framework (WindowsFingerprint, ADR 0098; null without its
+        // natives). A credential is confirmed by Windows Hello (the same backend trust and
+        // the window manager read, so the three cannot disagree); while it reports no
+        // credential, no prompt reaches it.
         services.put(Context.AUTH_SERVICE, StandIn.of(
                 android.hardware.biometrics.IAuthService.class,
                 new AuthService(new AuthServiceHost(am, atm, pm, trust.asInterface()),
-                        WindowsHello.create())).asBinder());
+                        hello, WindowsFingerprint.create())).asBinder());
         services.put(Context.SHORTCUT_SERVICE, StandIn.of(
                 android.content.pm.IShortcutService.class,
                 new DeviceServices.ShortcutService(pm, am.callers())).asBinder());

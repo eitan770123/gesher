@@ -10,6 +10,8 @@
 //   CameraMetadataNative (camera_metadata_jni.cc); ImageReader, SurfaceUtils
 //   and com.gesher.server.CameraFrames (camera_frames.cc).
 // - com.gesher.server.WindowsCaptions: Windows' caption style (caption_jni.cc).
+// - com.gesher.server.WindowsKeyWrap: the TPM wrapping key (keywrap_jni.cc
+//   over keywrap_win.cc, ADR 0099), for the AndroidKeyStore master key.
 
 #include <jni.h>
 #include <log/log.h>
@@ -212,6 +214,8 @@ int register_gesher_speech(JNIEnv* env);  // speech_jni.cc
 int register_gesher_captions(JNIEnv* env);  // caption_jni.cc
 int register_gesher_speech_recognition(JNIEnv* env);  // speech_recognition_jni.cc
 int register_gesher_hello(JNIEnv* env);  // hello_jni.cc
+int register_gesher_fingerprint(JNIEnv* env);  // winbio_jni.cc
+int register_gesher_keywrap(JNIEnv* env);  // keywrap_jni.cc
 
 int register_gesher_devices(JNIEnv* env) {
   register_gesher_sensors(env);
@@ -223,6 +227,8 @@ int register_gesher_devices(JNIEnv* env) {
   register_gesher_captions(env);
   register_gesher_speech_recognition(env);
   register_gesher_hello(env);
+  register_gesher_fingerprint(env);
+  register_gesher_keywrap(env);
   RegisterGesherNatives(env, "com/gesher/server/WindowsCamera", gWindowsCameraMethods,
                         NELEM(gWindowsCameraMethods));
   RegisterGesherNatives(env, "com/gesher/server/WindowsLocation", gWindowsLocationMethods,

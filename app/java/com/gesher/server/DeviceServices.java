@@ -186,10 +186,24 @@ final class DeviceServices {
     }
 
     /**
-     * {@code trust}: TrustManager service stand-in for ITrustManager. Reports device as
-     * unlocked and not secure so KeyguardManager initializes and isDeviceSecure() returns false.
+     * {@code trust}: TrustManager service stand-in for ITrustManager. Reports the device
+     * as unlocked (there is no lock screen to be locked behind) and as secure exactly
+     * when the signed-in Windows user can confirm a credential through Windows Hello
+     * ({@link DeviceCredential}, ADR 0091 phase 2), so KeyguardManager.isDeviceSecure()
+     * and AuthService's credentialAvailable agree with the confirm flow.
      */
     static final class TrustService extends ITrustManager.Default {
+        private final WindowsHelloBackend mBackend;
+
+        /** Without a backend the device is not secure, as before (host tests, old builds). */
+        TrustService() {
+            this(null);
+        }
+
+        TrustService(WindowsHelloBackend backend) {
+            mBackend = backend;
+        }
+
         @Override
         public boolean isDeviceLocked(int userId, int deviceId) {
             return false;
@@ -197,7 +211,7 @@ final class DeviceServices {
 
         @Override
         public boolean isDeviceSecure(int userId, int deviceId) {
-            return false;
+            return DeviceCredential.isSecure(mBackend);
         }
     }
 

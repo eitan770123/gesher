@@ -5,8 +5,6 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -27,6 +25,8 @@ import java.security.Provider;
 import java.security.SecureRandom;
 import java.security.Security;
 import java.security.Signature;
+import java.security.UnrecoverableEntryException;
+import java.security.UnrecoverableKeyException;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
@@ -66,17 +66,26 @@ import javax.security.auth.x500.X500Principal;
  * Cipher, Signature and Mac of the other providers use them. Key pairs get a self-signed
  * certificate from the spec's subject, serial and validity, as KeyMint gives them.
  *
- * <p>The keys of an app are in its data directory ({@value #FILE}), unencrypted: the
- * Windows user's profile protects them, nothing binds them to the hardware or to the
- * user's authentication. Authorizations in the spec (purposes, user authentication,
- * StrongBox, attestation) are not enforced. Before the app's Application exists, keys
- * are kept in memory and written to the file once it does.
+ * <p>The keys of an app are in its data directory ({@value #FILE}). When the
+ * machine has a TPM, the file is GKS2 (ADR 0099): the GKS1 payload encrypted
+ * with a random AES-256 master key that only the TPM-held wrapping key can
+ * unwrap — Windows asks for Hello on every unwrap, once per process. Without
+ * a TPM the file stays GKS1, unencrypted, as before: the Windows user's
+ * profile protects it, nothing binds it to the hardware or to the user's
+ * authentication. User authentication from the spec is enforced (ADR 0099 phase 2):
+ * a key that requires it leaves the store only with a fresh auth token (AuthGate),
+ * and only from a TPM-wrapped store. Purposes, StrongBox and attestation are still
+ * not enforced. Before the app's Application exists, keys are kept in memory and
+ * written to the file once it does.
  */
 public final class AndroidKeyStore extends Provider {
+    private static final long serialVersionUID = 1L;
+
     static final String NAME = "AndroidKeyStore";
     static final String FILE = ".gesher-keystore";
 
-    public AndroidKeyStore() {
+    @SuppressWarnings("deprecation")  // Provider(String, double, String) is the only
+    public AndroidKeyStore() {        // constructor Android's Provider offers.
         super(NAME, 1.0, "Gesher's AndroidKeyStore: software keys in the app's data directory");
         put("KeyStore." + NAME, Spi.class.getName());
         put("KeyGenerator.AES", Aes.class.getName());
@@ -121,13 +130,71 @@ public final class AndroidKeyStore extends Provider {
         final Key key;               // SECRET, PRIVATE
         final Certificate[] chain;   // PRIVATE: the key's chain; TRUSTED: the certificate
         final Date created;
+        /** Whether the key needs user authentication to leave the store (ADR 0099 phase 2). */
+        final boolean authRequired;
+        /** Seconds an authentication stays fresh for this key; at most 0: every use. */
+        final int authValiditySeconds;
+        /** The authenticators the key accepts (BiometricManager.Authenticators). */
+        final int authAuthenticators;
 
         Entry(int kind, Key key, Certificate[] chain, Date created) {
+            this(kind, key, chain, created, null);
+        }
+
+        Entry(int kind, Key key, Certificate[] chain, Date created,
+                AuthRequirement requirement) {
             this.kind = kind;
             this.key = key;
             this.chain = chain;
             this.created = created;
+            this.authRequired = requirement != null;
+            this.authValiditySeconds = requirement != null ? requirement.validitySeconds : -1;
+            this.authAuthenticators = requirement != null ? requirement.authenticators : 0;
         }
+
+        /** This entry with its auth requirement (read from the file's auth table). */
+        Entry withAuth(boolean required, int validitySeconds, int authenticators) {
+            return new Entry(kind, key, chain, created,
+                    required ? new AuthRequirement(authenticators, validitySeconds) : null);
+        }
+    }
+
+    /** The user-authentication requirement of a key, from its spec or protection. */
+    private static final class AuthRequirement {
+        final int authenticators;
+        final int validitySeconds;
+
+        AuthRequirement(int authenticators, int validitySeconds) {
+            this.authenticators = authenticators;
+            this.validitySeconds = validitySeconds;
+        }
+    }
+
+    /**
+     * The auth requirement of a KeyGenParameterSpec or KeyProtection, or null when the
+     * key needs no authentication. Only the old API-23 getters are read
+     * ({@code isUserAuthenticationRequired} and
+     * {@code getUserAuthenticationValidityDurationSeconds}): the API-30
+     * {@code UserAuthenticationParameters} type and {@code getUserAuthenticationParameters()}
+     * are not on this framework's compile class path, so the authenticator type an
+     * app asked for with {@code setUserAuthenticationParameters(...)} cannot be seen
+     * here. Every auth-bound key therefore accepts a Strong biometric or the device
+     * credential, usable for the spec's validity window (per-use when -1). That is a
+     * deliberate, documented weakening for a spec that asked for BIOMETRIC_STRONG
+     * only (ADR 0099): the provider cannot express the distinction with the old
+     * getters, and refusing such keys outright would break the phase-2 feature.
+     */
+    private static AuthRequirement requirement(boolean required, int validitySeconds) {
+        if (!required) return null;
+        int authenticators = android.hardware.biometrics.BiometricManager.Authenticators
+                .BIOMETRIC_STRONG
+                | android.hardware.biometrics.BiometricManager.Authenticators.DEVICE_CREDENTIAL;
+        return new AuthRequirement(authenticators, validitySeconds);
+    }
+
+    /** Whether this process's store is TPM-wrapped (AuthGate's hardware gate). */
+    static boolean isHardwareBacked() {
+        return Store.isHardwareBacked();
     }
 
     /**
@@ -140,6 +207,14 @@ public final class AndroidKeyStore extends Provider {
         private static File sFile;     // the file read, null before the app's data directory
         private static long sStamp;
         private static long sLength;
+        // ADR 0099: the unwrapped master key, or null when this machine cannot wrap
+        // keys. sMasterTried caches the answer for the process: a canceled Hello
+        // prompt leaves the keys unavailable until the process restarts.
+        private static SecretKey sMasterKey;
+        private static boolean sMasterTried;
+        // True once a GKS2 file was read or written: the file is never written back
+        // unencrypted, even when the TPM key disappears.
+        private static boolean sWrapped;
 
         private static File file() {
             try {
@@ -148,6 +223,92 @@ public final class AndroidKeyStore extends Provider {
                 return dir != null ? new File(dir, FILE) : null;
             } catch (RuntimeException e) {
                 return null;
+            }
+        }
+
+        private static String packageName() {
+            try {
+                android.app.Application app = android.app.ActivityThread.currentApplication();
+                return app != null ? app.getPackageName() : null;
+            } catch (RuntimeException e) {
+                return null;
+            }
+        }
+
+        /**
+         * The TPM-wrapped master key, or null when this machine cannot wrap keys.
+         * The wrapped key lives in {@link KeystoreWrap#WRAP_FILE} next to the store;
+         * when it is missing, a fresh master key is made and wrapped (which creates
+         * the app's TPM key). Unwrapping shows Windows' consent prompt once.
+         */
+        private static SecretKey masterKey(File dir, String pkg) {
+            if (sMasterTried) return sMasterKey;
+            sMasterTried = true;
+            try {
+                return masterKeyOrNull(dir, pkg);
+            } catch (RuntimeException e) {
+                // Best effort by design: a TPM surprise must never break the store.
+                log("cannot get the master key: " + e);
+                return null;
+            }
+        }
+
+        private static SecretKey masterKeyOrNull(File dir, String pkg) {
+            if (dir == null || pkg == null) return null;
+            com.gesher.server.WindowsKeyWrap wrap = com.gesher.server.WindowsKeyWrap.create();
+            if (wrap == null) {
+                log("no TPM wrapping key: the natives are not in this runtime");
+                return null;
+            }
+            File wrapFile = new File(dir, KeystoreWrap.WRAP_FILE);
+            byte[] wrapped = readWrapFile(wrapFile);
+            if (wrapped == null && wrapFile.exists()) return null;  // unreadable wrap file
+            if (wrapped == null) {
+                SecretKey fresh = KeystoreWrap.newMasterKey();
+                byte[] w = wrap.wrap(pkg, fresh.getEncoded());
+                if (w == null) {
+                    log("cannot wrap a new master key: the keys stay unencrypted");
+                    return null;
+                }
+                if (!writeWrapFile(wrapFile, w)) return null;
+                sMasterKey = fresh;
+                return sMasterKey;
+            }
+            byte[] raw = wrap.unwrap(pkg, wrapped);
+            if (raw == null || raw.length != KeystoreWrap.MASTER_KEY_BYTES) {
+                log("cannot unwrap the master key: the stored keys are not used");
+                return null;
+            }
+            sMasterKey = KeystoreWrap.masterKeyFromBytes(raw);
+            return sMasterKey;
+        }
+
+        private static byte[] readWrapFile(File f) {
+            if (!f.exists()) return null;
+            try {
+                byte[] bytes = java.nio.file.Files.readAllBytes(f.toPath());
+                return KeystoreWrap.decodeWrapFile(bytes);
+            } catch (IOException e) {
+                log("cannot read " + f + ": " + e);
+                return null;
+            }
+        }
+
+        private static boolean writeWrapFile(File f, byte[] wrapped) {
+            File tmp = new File(f.getPath() + ".tmp");
+            try {
+                java.nio.file.Files.write(tmp.toPath(), KeystoreWrap.encodeWrapFile(wrapped));
+                try {
+                    java.nio.file.Files.move(tmp.toPath(), f.toPath(),
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                } catch (IOException | RuntimeException e) {
+                    if (!f.delete() && f.exists()) throw e;
+                    if (!tmp.renameTo(f)) throw new IOException("cannot rename " + tmp);
+                }
+                return true;
+            } catch (IOException e) {
+                log("cannot write " + f + ": " + e);
+                return false;
             }
         }
 
@@ -176,6 +337,12 @@ public final class AndroidKeyStore extends Provider {
             sLength = sFile.length();
         }
 
+        /** Whether this store's keys are TPM-wrapped: the master key was unwrapped. */
+        static synchronized boolean isHardwareBacked() {
+            sync();
+            return sMasterKey != null;
+        }
+
         static synchronized Entry get(String alias) {
             sync();
             return sEntries.get(alias);
@@ -201,9 +368,10 @@ public final class AndroidKeyStore extends Provider {
         private static Map<String, Entry> read(File f) {
             Map<String, Entry> out = new LinkedHashMap<>();
             if (!f.exists()) return out;
-            try (DataInputStream in = new DataInputStream(new java.io.BufferedInputStream(
-                    new FileInputStream(f)))) {
-                if (in.readInt() != MAGIC) throw new IOException("not a Gesher key store");
+            try {
+                byte[] body = readBody(f);
+                if (body == null) return out;
+                DataInputStream in = new DataInputStream(new ByteArrayInputStream(body));
                 int n = in.readInt();
                 CertificateFactory x509 = null;
                 for (int i = 0; i < n; i++) {
@@ -226,32 +394,137 @@ public final class AndroidKeyStore extends Provider {
                     }
                     out.put(alias, new Entry(kind, key, chain, created));
                 }
+                // ADR 0099 phase 2: the auth table follows the entries (nothing for a file
+                // without auth-bound keys, so old files read exactly as before). A corrupt
+                // table drops the whole read: entries without their requirements would be
+                // released without authentication.
+                try {
+                    readAuthTable(in, out);
+                } catch (IOException e) {
+                    log("cannot read the auth table of " + f + ", its keys are not used: " + e);
+                    return new LinkedHashMap<>();
+                }
             } catch (IOException | java.security.GeneralSecurityException e) {
+                // A file that cannot be read whole yields no keys at all: a partial
+                // read could hold an auth-bound key before its auth table was read,
+                // and releasing it without authentication would defeat phase 2.
                 log("cannot read " + f + ", its keys are not used: " + e);
+                return new LinkedHashMap<>();
             }
             return out;
         }
 
+        /**
+         * The auth table: the entries that need user authentication. Nothing follows the
+         * entries of a file without one, so a legacy file — and an old build reading a
+         * new file — is unaffected. Layout: the count, then per entry the alias, 1, the
+         * validity seconds and the authenticators mask.
+         */
+        private static void readAuthTable(DataInputStream in, Map<String, Entry> out)
+                throws IOException {
+            if (in.available() == 0) return;
+            int count = in.readInt();
+            for (int i = 0; i < count; i++) {
+                String alias = in.readUTF();
+                boolean required = in.readByte() != 0;
+                int validitySeconds = in.readInt();
+                int authenticators = in.readInt();
+                Entry e = out.get(alias);
+                if (e != null && required) {
+                    out.put(alias, e.withAuth(true, validitySeconds, authenticators));
+                }
+            }
+        }
+
+        /**
+         * The GKS1 body: a GKS1 file's own bytes, or a GKS2 file's payload
+         * decrypted with the master key. Null when the file cannot be used
+         * (the reason is logged): an unknown magic throws, a GKS2 file whose
+         * master key cannot be unwrapped returns null.
+         */
+        private static byte[] readBody(File f) throws IOException {
+            byte[] all = java.nio.file.Files.readAllBytes(f.toPath());
+            if (all.length < 4) throw new IOException("short key store");
+            int magic = ((all[0] & 0xff) << 24) | ((all[1] & 0xff) << 16)
+                    | ((all[2] & 0xff) << 8) | (all[3] & 0xff);
+            if (magic == MAGIC) {
+                return java.util.Arrays.copyOfRange(all, 4, all.length);
+            }
+            if (magic == KeystoreWrap.MAGIC_GKS2) {
+                sWrapped = true;
+                SecretKey master = masterKey(f.getParentFile(), packageName());
+                if (master == null) return null;
+                try {
+                    return KeystoreWrap.decrypt(all, master);
+                } catch (java.security.GeneralSecurityException e) {
+                    log("cannot decrypt " + f + ": " + e);
+                    return null;
+                }
+            }
+            throw new IOException("not a Gesher key store");
+        }
+
         private static void write() {
             if (sFile == null) return;
-            File tmp = new File(sFile.getPath() + ".tmp");
+            // The GKS1 body first (the entry encoding is unchanged), then the
+            // file's bytes: GKS2 when the TPM key is there, GKS1 when this
+            // machine cannot wrap keys. A GKS2 file is never written back
+            // unencrypted when its master key is unavailable.
+            byte[] file;
             try {
-                try (DataOutputStream out = new DataOutputStream(new java.io.BufferedOutputStream(
-                        new FileOutputStream(tmp)))) {
-                    out.writeInt(MAGIC);
-                    out.writeInt(sEntries.size());
+                ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                DataOutputStream out = new DataOutputStream(bytes);
+                out.writeInt(sEntries.size());
+                for (Map.Entry<String, Entry> e : sEntries.entrySet()) {
+                    Entry entry = e.getValue();
+                    out.writeUTF(e.getKey());
+                    out.writeByte(entry.kind);
+                    out.writeLong(entry.created.getTime());
+                    out.writeUTF(entry.key != null ? entry.key.getAlgorithm() : "");
+                    byte[][] parts = encode(entry);
+                    writeBytes(out, parts[0]);
+                    out.writeInt(parts.length - 1);
+                    for (int i = 1; i < parts.length; i++) writeBytes(out, parts[i]);
+                }
+                // ADR 0099 phase 2: the auth table follows the entries. Nothing is written
+                // for a store without auth-bound keys, so its files stay byte-identical.
+                int authCount = 0;
+                for (Entry entry : sEntries.values()) if (entry.authRequired) authCount++;
+                if (authCount > 0) {
+                    out.writeInt(authCount);
                     for (Map.Entry<String, Entry> e : sEntries.entrySet()) {
                         Entry entry = e.getValue();
+                        if (!entry.authRequired) continue;
                         out.writeUTF(e.getKey());
-                        out.writeByte(entry.kind);
-                        out.writeLong(entry.created.getTime());
-                        out.writeUTF(entry.key != null ? entry.key.getAlgorithm() : "");
-                        byte[][] parts = encode(entry);
-                        writeBytes(out, parts[0]);
-                        out.writeInt(parts.length - 1);
-                        for (int i = 1; i < parts.length; i++) writeBytes(out, parts[i]);
+                        out.writeByte(1);
+                        out.writeInt(entry.authValiditySeconds);
+                        out.writeInt(entry.authAuthenticators);
                     }
                 }
+                out.flush();
+                byte[] body = bytes.toByteArray();
+                SecretKey master = masterKey(sFile.getParentFile(), packageName());
+                if (master != null) {
+                    file = KeystoreWrap.encrypt(body, master);
+                    sWrapped = true;
+                } else if (sWrapped) {
+                    log("the TPM key is unavailable: the keys stay in memory");
+                    return;
+                } else {
+                    ByteArrayOutputStream withMagic = new ByteArrayOutputStream(4 + body.length);
+                    DataOutputStream magic = new DataOutputStream(withMagic);
+                    magic.writeInt(MAGIC);
+                    magic.write(body);
+                    magic.flush();
+                    file = withMagic.toByteArray();
+                }
+            } catch (IOException | java.security.GeneralSecurityException e) {
+                log("cannot write " + sFile + ", the keys stay in memory: " + e);
+                return;
+            }
+            File tmp = new File(sFile.getPath() + ".tmp");
+            try {
+                java.nio.file.Files.write(tmp.toPath(), file);
                 try {
                     java.nio.file.Files.move(tmp.toPath(), sFile.toPath(),
                             java.nio.file.StandardCopyOption.REPLACE_EXISTING);
@@ -260,7 +533,7 @@ public final class AndroidKeyStore extends Provider {
                     if (!tmp.renameTo(sFile)) throw new IOException("cannot rename " + tmp);
                 }
                 stamp();
-            } catch (IOException | KeyStoreException e) {
+            } catch (IOException e) {
                 log("cannot write " + sFile + ", the keys stay in memory: " + e);
             }
         }
@@ -307,9 +580,16 @@ public final class AndroidKeyStore extends Provider {
     /** KeyStore "AndroidKeyStore": load(null) only, the keys are the Store's. */
     public static final class Spi extends KeyStoreSpi {
         @Override
-        public Key engineGetKey(String alias, char[] password) {
+        public Key engineGetKey(String alias, char[] password)
+                throws NoSuchAlgorithmException, UnrecoverableKeyException {
             Entry e = alias != null ? Store.get(alias) : null;
-            return e != null ? e.key : null;
+            if (e == null || e.key == null) return null;
+            if (e.authRequired) {
+                // ADR 0099 phase 2: the key leaves the store only with a fresh token, from
+                // a TPM-wrapped store. Certificates are public and are not gated.
+                AuthGate.requireRelease(e.authAuthenticators, e.authValiditySeconds, alias);
+            }
+            return e.key;
         }
 
         @Override
@@ -425,9 +705,15 @@ public final class AndroidKeyStore extends Provider {
 
         /** Entries without a password, as Android's (KeyProtection is a ProtectionParameter). */
         @Override
-        public KeyStore.Entry engineGetEntry(String alias, KeyStore.ProtectionParameter param) {
+        public KeyStore.Entry engineGetEntry(String alias, KeyStore.ProtectionParameter param)
+                throws KeyStoreException, NoSuchAlgorithmException, UnrecoverableEntryException {
             Entry e = alias != null ? Store.get(alias) : null;
             if (e == null) return null;
+            if (e.authRequired && !AuthGate.authorizesRelease(
+                    e.authAuthenticators, e.authValiditySeconds, alias)) {
+                throw new UnrecoverableEntryException("user authentication required for " + alias
+                        + ": no fresh authentication, or the store is not TPM-wrapped");
+            }
             switch (e.kind) {
                 case SECRET:
                     return new KeyStore.SecretKeyEntry((SecretKey) e.key);
@@ -438,16 +724,29 @@ public final class AndroidKeyStore extends Provider {
             }
         }
 
-        /** Imports a key or certificate; the protection (KeyProtection) is not enforced. */
+        /**
+         * Imports a key or certificate. A KeyProtection that requires user authentication
+         * is recorded on the entry (ADR 0099 phase 2); the key is then released only
+         * with a fresh token.
+         */
         @Override
         public void engineSetEntry(String alias, KeyStore.Entry entry,
                 KeyStore.ProtectionParameter param) throws KeyStoreException {
+            AuthRequirement requirement = null;
+            if (param instanceof android.security.keystore.KeyProtection) {
+                android.security.keystore.KeyProtection protection =
+                        (android.security.keystore.KeyProtection) param;
+                requirement = requirement(protection.isUserAuthenticationRequired(),
+                        protection.getUserAuthenticationValidityDurationSeconds());
+            }
             if (entry instanceof KeyStore.SecretKeyEntry) {
-                engineSetKeyEntry(alias, ((KeyStore.SecretKeyEntry) entry).getSecretKey(), null,
-                        null);
+                Store.put(alias, new Entry(SECRET,
+                        ((KeyStore.SecretKeyEntry) entry).getSecretKey(), new Certificate[0],
+                        new Date(), requirement));
             } else if (entry instanceof KeyStore.PrivateKeyEntry) {
                 KeyStore.PrivateKeyEntry p = (KeyStore.PrivateKeyEntry) entry;
-                engineSetKeyEntry(alias, p.getPrivateKey(), null, p.getCertificateChain());
+                Store.put(alias, new Entry(PRIVATE, p.getPrivateKey(),
+                        p.getCertificateChain().clone(), new Date(), requirement));
             } else if (entry instanceof KeyStore.TrustedCertificateEntry) {
                 engineSetCertificateEntry(alias,
                         ((KeyStore.TrustedCertificateEntry) entry).getTrustedCertificate());
@@ -478,6 +777,7 @@ public final class AndroidKeyStore extends Provider {
         private String alias;
         private int bits;
         private SecureRandom random;
+        private AuthRequirement requirement;
 
         SecretKeyGenerator(String algorithm, int defaultBits) {
             this.algorithm = algorithm;
@@ -516,6 +816,10 @@ public final class AndroidKeyStore extends Provider {
             alias = spec.getKeystoreAlias();
             bits = size;
             this.random = random != null ? random : new SecureRandom();
+            // ADR 0099 phase 2: the spec's user-authentication requirement is recorded on
+            // the entry; the key is released only with a fresh token (AuthGate).
+            requirement = requirement(spec.isUserAuthenticationRequired(),
+                    spec.getUserAuthenticationValidityDurationSeconds());
         }
 
         @Override
@@ -525,7 +829,8 @@ public final class AndroidKeyStore extends Provider {
             random.nextBytes(raw);
             SecretKey key = new SecretKeySpec(raw, algorithm);
             try {
-                Store.put(alias, new Entry(SECRET, key, new Certificate[0], new Date()));
+                Store.put(alias, new Entry(SECRET, key, new Certificate[0], new Date(),
+                        requirement));
             } catch (KeyStoreException e) {
                 throw new java.security.ProviderException("Failed to store " + alias, e);
             }
@@ -590,6 +895,7 @@ public final class AndroidKeyStore extends Provider {
         private Date notBefore;
         private Date notAfter;
         private SecureRandom random;
+        private AuthRequirement requirement;
 
         PairGenerator(String algorithm) {
             this.algorithm = algorithm;
@@ -616,6 +922,10 @@ public final class AndroidKeyStore extends Provider {
                 serial = spec.getCertificateSerialNumber();
                 notBefore = spec.getCertificateNotBefore();
                 notAfter = spec.getCertificateNotAfter();
+                // ADR 0099 phase 2: the spec's user-authentication requirement is recorded
+                // on the entry; the key is released only with a fresh token (AuthGate).
+                requirement = requirement(spec.isUserAuthenticationRequired(),
+                        spec.getUserAuthenticationValidityDurationSeconds());
             } else if (params instanceof android.security.KeyPairGeneratorSpec) {
                 android.security.KeyPairGeneratorSpec spec =
                         (android.security.KeyPairGeneratorSpec) params;
@@ -659,7 +969,7 @@ public final class AndroidKeyStore extends Provider {
                 KeyPair pair = g.generateKeyPair();
                 Certificate cert = selfSigned(pair);
                 Store.put(alias, new Entry(PRIVATE, pair.getPrivate(), new Certificate[] {cert},
-                        new Date()));
+                        new Date(), requirement));
                 return pair;
             } catch (java.security.GeneralSecurityException | IOException e) {
                 throw new java.security.ProviderException("Failed to generate key pair " + alias, e);

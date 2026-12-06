@@ -1174,6 +1174,38 @@
     "cp_remove_account_failed": {
       "en": "Could not remove account {0}.",
       "he": "לא ניתן להסיר את החשבון {0}."
+    },
+    "fingerprint_window_title": {
+      "en": "Gesher — fingerprint",
+      "he": "גשר — טביעת אצבע"
+    },
+    "fingerprint_touch": {
+      "en": "Touch the fingerprint sensor",
+      "he": "גע בחיישן טביעת האצבע"
+    },
+    "fingerprint_not_recognized": {
+      "en": "Not recognized. Try again.",
+      "he": "לא זוהה. נסה שוב."
+    },
+    "fingerprint_bad_capture": {
+      "en": "Lift your finger and touch the sensor again.",
+      "he": "הרם את האצבע וגע שוב בחיישן."
+    },
+    "fingerprint_verified": {
+      "en": "Verified",
+      "he": "אומת"
+    },
+    "fingerprint_lockout": {
+      "en": "Too many attempts. Try again later.",
+      "he": "יותר מדי ניסיונות. נסה שוב מאוחר יותר."
+    },
+    "fingerprint_use_credential": {
+      "en": "Use PIN",
+      "he": "שימוש ב-PIN"
+    },
+    "fingerprint_cancel": {
+      "en": "Cancel",
+      "he": "ביטול"
     }
   }
 }

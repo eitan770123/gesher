@@ -60,7 +60,7 @@ jobs:
       # The tag filter's * also matches e.g. v1.2.3-rc1. Stop such a run here,
       # before every build job (they all depend on this one), not hours later.
       - name: Validate pushed version tag
-        if: ${{ github.repository == 'gesher-runtime/gesher' && github.event_name == 'push' && github.ref_type == 'tag' }}
+        if: ${{ github.repository == 'eitan770123/gesher' && github.event_name == 'push' && github.ref_type == 'tag' }}
         env:
           TAG: ${{ github.ref_name }}
         run: |
@@ -308,6 +308,20 @@ jobs:
         run: |
           & .\hello-windows.exe
           if ($LASTEXITCODE -ne 0) { throw 'Windows Hello verifier contracts failed' }
+      - name: Build actual Windows TPM keywrap contracts (ADR 0099)
+        if: ${{ !cancelled() }}
+        shell: cmd
+        run: cl /nologo /std:c++17 /EHsc /W4 /WX /D_WIN32_WINNT=0x0A00 /Icompat\devices tests\biometrics\keywrap_windows_test.cc compat\devices\keywrap_win.cc /Fe:keywrap-windows.exe
+      - name: Windows TPM keywrap availability and round-trip without UI
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          & .\keywrap-windows.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Windows keywrap contracts failed' }
+      - name: Keystore GKS2 wrap contracts on Windows' JVM (ADR 0099)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: python tools/test_key_wrap_contracts.py --java-home "$JAVA_HOME"
       - name: Exact native reader ownership and handle reuse controls
         if: ${{ !cancelled() }}
         shell: pwsh
@@ -898,6 +912,10 @@ jobs:
         if: matrix.group == 'java'
         run: python3 tools/test_auth_service_contracts.py --java-home "$JAVA_HOME"
 
+      - name: Keystore auth-token contracts (ADR 0099 phase 2)
+        if: matrix.group == 'java'
+        run: python3 tools/test_keystore_auth_tokens.py --java-home "$JAVA_HOME"
+
       - name: MediaDataSource adapter contracts with checked JNI and UBSan
         if: matrix.group == 'media'
         run: python3 tools/test_media_callback_adapter.py
@@ -1171,7 +1189,7 @@ jobs:
             --output out/arm64_tls_lifecycle_test.exe
           # Immutable pre-change owner and matching reviewed measurement fixture.
           # The current fixture additionally checks later signal/fork lifecycle work.
-          git fetch --no-tags --depth=1 https://github.com/gesher-runtime/gesher.git d38b5549dc3963f8d491e9205f9b2743bb6d3745 c65f4b119f79c586aaec043f166efa3afb567e06
+          git fetch --no-tags --depth=1 origin d38b5549dc3963f8d491e9205f9b2743bb6d3745 c65f4b119f79c586aaec043f166efa3afb567e06
           python3 tools/test_arm64_tls_lifecycle.py --compile-only \
             --source-ref d38b5549dc3963f8d491e9205f9b2743bb6d3745 \
             --fixture-ref c65f4b119f79c586aaec043f166efa3afb567e06 \

@@ -453,9 +453,18 @@ and per-app locales, and no store delivers a missing split later
 ([ADR 0091](decisions/0091-apk-bundle-selection.md)). An XAPK
 (APKPure's format) whose `manifest.json` lists `split_apks` installs those
 files; any other archive without a `toc.pb` (`.apkm`, `.apk+`, an older
-`.xapk`) installs every `.apk` in it. Installed files are named from their
+`.xapk`) installs every `.apk` in it except the ABI config splits other than
+the device's best: `base.apk` and the density and language splits are all
+installed, but of `split_config.<abi>.apk` only the split for the ABI Gesher
+prefers (x86_64, then arm64-v8a) is installed, so an app is never installed
+with two ABIs' native code at once. Installed files are named from their
 manifests (`base.apk`, `split_<split name>.apk`), as Android's package
-installer names them, whatever the archive calls them. A loose APK's
+installer names them, whatever the archive calls them.
+
+Temporary exception: Discount Bank (`com.ideomobile.discount`) installs its
+arm64-v8a split instead of x86_64, because its x86_64 native code crashes at
+startup (upstream issue #510; upstream fix #777 is not imported yet). Remove
+this exception when #777 is imported. A loose APK's
 `split_*.apk` and `config.*.apk` neighbours are its companions only when their
 manifests name its package; APKs whose manifests identify a different package
 are left out and logged. An unreadable or malformed companion cannot establish
@@ -625,3 +634,4 @@ foreground, blue background, masked corners) and checks `Gesher.Apk`'s
 there. `tests/windows/tracks/55-shell.ps1` checks the label and the icon of
 lifecycle.apk, components.apk and peer.apk (the framework's default icon) on
 both test runners.
+

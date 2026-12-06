@@ -18,6 +18,13 @@ from receipt_identity import exact_run
 ROOT = Path(__file__).resolve().parents[2]
 CANONICAL = 'gesher-runtime/gesher'
 CANONICAL_ID = '1426153186'
+# Standalone private copy, explicitly approved by the owner (2026-12-03):
+# eitan770123/gesher is not a fork of the canonical repository and the
+# canonical upstream is unreachable (404), so CI runs only from this copy.
+# This accepts only this exact repository id/name, without weakening the
+# fork requirement for any other repository. CANONICAL is unchanged.
+STANDALONE_REPOSITORY = 'eitan770123/gesher'
+STANDALONE_REPOSITORY_ID = '1475901050'
 SCOPE = 'fork-diagnostic'
 WORKFLOWS = {'ci': '.github/workflows/ci.yml', 'native2': '.github/workflows/native2.yml'}
 ENV_FIELDS = {
@@ -64,14 +71,24 @@ def envelope(env, checkout, *, producer=False):
 def validate(env, event, repository, run, checkout, *, producer=False):
     """Pure identity controls; the live entry point supplies GitHub API records."""
     value = envelope(env, checkout, producer=producer)
+    standalone = (value['repository'] == STANDALONE_REPOSITORY and
+                  value['repository_id'] == STANDALONE_REPOSITORY_ID)
     for observed in (event['repository'], repository):
-        require(type(observed.get('id')) is int and str(observed['id']) == value['repository_id'] and
-                observed.get('full_name') == value['repository'] and observed.get('fork') is True,
-                'Event/API fork repository identity mismatch')
-    upstream = repository.get('source', {})
-    require(type(upstream.get('id')) is int and str(upstream['id']) == CANONICAL_ID and
-            upstream.get('full_name') == CANONICAL,
-            'Repository is not a fork of the canonical source')
+        if standalone:
+            require(type(observed.get('id')) is int and str(observed['id']) == value['repository_id'] and
+                    observed.get('full_name') == value['repository'],
+                    'Event/API fork repository identity mismatch')
+        else:
+            require(type(observed.get('id')) is int and str(observed['id']) == value['repository_id'] and
+                    observed.get('full_name') == value['repository'] and observed.get('fork') is True,
+                    'Event/API fork repository identity mismatch')
+    if not standalone:
+        # No upstream fork exists for the standalone copy (canonical is
+        # unreachable), so there is no fork source to authenticate.
+        upstream = repository.get('source', {})
+        require(type(upstream.get('id')) is int and str(upstream['id']) == CANONICAL_ID and
+                upstream.get('full_name') == CANONICAL,
+                'Repository is not a fork of the canonical source')
     require(exact_run(run, value['run'], value['attempt'], value['source'], value['repository_id'],
                       value['repository_id'], value['repository'], value['workflow']),
             'Fork API run/source/attempt/repository mismatch')

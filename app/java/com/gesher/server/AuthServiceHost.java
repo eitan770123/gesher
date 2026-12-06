@@ -74,6 +74,22 @@ final class AuthServiceHost implements AuthService.Host {
         }
     }
 
+    private Boolean mTpmAvailable;  // cached: TPM presence does not change at runtime
+
+    @Override
+    public synchronized boolean isTpmAvailable() {
+        if (mTpmAvailable != null) return mTpmAvailable;
+        boolean available = false;
+        try {
+            WindowsKeyWrap wrap = WindowsKeyWrap.create();
+            if (wrap != null) available = wrap.status(new int[1]) == WindowsKeyWrap.READY;
+        } catch (RuntimeException e) {
+            SystemServer.log("auth: TPM status not available: " + e);
+        }
+        mTpmAvailable = available;
+        return available;
+    }
+
     @Override
     public CharSequence string(String name) {
         Resources res = Resources.getSystem();
@@ -86,6 +102,18 @@ final class AuthServiceHost implements AuthService.Host {
             case "config_biometric_prompt_ui_package":
                 return res.getString(
                         com.android.internal.R.string.config_biometric_prompt_ui_package);
+            // BiometricManager.Strings for the fingerprint reader (ADR 0098).
+            case "fingerprint_app_setting_name":
+                return res.getString(com.android.internal.R.string.fingerprint_app_setting_name);
+            case "fingerprint_or_screen_lock_app_setting_name":
+                return res.getString(
+                        com.android.internal.R.string.fingerprint_or_screen_lock_app_setting_name);
+            case "fingerprint_dialog_default_subtitle":
+                return res.getString(
+                        com.android.internal.R.string.fingerprint_dialog_default_subtitle);
+            case "fingerprint_or_screen_lock_dialog_default_subtitle":
+                return res.getString(com.android.internal.R.string
+                        .fingerprint_or_screen_lock_dialog_default_subtitle);
             default:
                 throw new IllegalArgumentException("auth string " + name);
         }

@@ -184,6 +184,8 @@ Not reported:
 | `android.hardware.location`, `.location.network` | always | LocationManagerService, Windows location with IP fallback |
 | `android.hardware.location.gps` | Windows has a GNSS receiver (`WindowsLocation.hasGnssReceiver`) | the gps provider gets its fixes |
 | `android.hardware.bluetooth`, `.bluetooth_le` | Windows radio / LE support | docs/bluetooth.md |
+| `android.hardware.fingerprint` | a fingerprint reader in the Windows Biometric Framework's census at boot (`WinBioEnumBiometricUnits`), enrolled or not | AuthService's fingerprint sensor over `WinBioVerify` (ADR 0098, ADR 0099 phase 2): Class 2 (BIOMETRIC_WEAK) without a TPM, Class 3 (BIOMETRIC_STRONG) when a TPM key is active — and then only with a fresh auth token; a CryptoObject prompt is approved only after an authenticate-first prompt, never in one prompt |
+| `android.software.secure_lock_screen` | Windows Hello is configured for the signed-in user (UserConsentVerifier availability `AVAILABLE`) | `KeyguardManager.isDeviceSecure()` / `isKeyguardSecure()` (TrustService, ADR 0091 phase 2); the credential is confirmed through Windows Hello, never a virtual PIN |
 | `android.hardware.camera.any` | a Windows camera, or the selected-image camera while the Control Center's "Allow choosing an image from the PC instead of taking a photo" setting is on at the device's start (CONTRIBUTING.md, PR #487) | CameraService (docs/devices.md) |
 | `android.hardware.camera` | a camera explicitly configured as rear-mounted (`GESHER_CAMERA_REAR_ID`), or the selected-image camera ("Gesher Image Picker", a rear camera without autofocus) while that setting is on | as above; Camera2 and the legacy API report it `LENS_FACING_BACK` |
 | `android.hardware.camera.front` | a camera not configured as rear: a PC's camera faces the user (maintainer-approved desktop default, CONTRIBUTING.md) | as above; Camera2 and the legacy API report it `LENS_FACING_FRONT` (`CAMERA_FACING_FRONT`) |
@@ -215,15 +217,14 @@ promises. Absent (c): nothing implements it.
 | `android.software.device_admin`, `.managed_users` | c | DevicePolicyManager is the unmanaged stand-in; no profiles or users |
 | `android.software.picture_in_picture`, `.expanded_picture_in_picture` | c | enterPictureInPictureMode and PiP windowing (could map to a small topmost window) |
 | `android.software.freeform_window_management`, `.activities_on_secondary_displays` | c | tasks are fullscreen on one display (`WINDOWING_MODE_FULLSCREEN`) |
-| `android.software.secure_lock_screen` | c | KeyguardManager reports not secure (TrustService); needs Windows sign-in / Hello as the device credential, including auth-bound Keystore keys |
 | `android.software.autofill`, `.credentials` | c | AutofillManager / CredentialManager services |
 | `android.software.midi` | c | a MidiManager service over Windows MIDI |
 | `android.software.connectionservice`, `.telecom`, `.sip`, `.sip.voip` | c | no Telecom service; SIP is deprecated in Android |
 | `android.software.controls`, `.window_magnification`, `.wallet_location_based_suggestions`, `.device_lock`, `.cant_save_state` | c | no service |
 | `android.software.ipsec_tunnels`, `.ipsec_tunnel_migration` | c | IpSecManager tunnels |
 | `android.software.verified_boot`, `android.hardware.security.model.compatible`, `.securely_removes_users` | c | no verified boot chain or Android security model attestation |
-| `android.hardware.hardware_keystore`, `.strongbox_keystore`, `.keystore.*`, `.identity_credential*` | c | the AndroidKeyStore is software; a TPM-backed KeyMint would be needed |
-| `android.hardware.fingerprint`, `.biometrics.face`, `.biometrics.iris` | c | BiometricPrompt over Windows Hello |
+| `android.hardware.hardware_keystore`, `.strongbox_keystore`, `.keystore.*`, `.identity_credential*` | c | the AndroidKeyStore is software; its keys at rest are TPM-wrapped when the machine has a TPM (ADR 0099), and an auth-bound key is released only after a fresh authentication (phase 2); a TPM-backed KeyMint would still be needed for attestation |
+| `android.hardware.biometrics.face`, `.biometrics.iris` | c | a face or iris sensor would need a Windows API that names the modality (Windows Hello's verifier does not) |
 | `android.hardware.usb.host`, `.usb.accessory` | c | UsbService has no host or device manager (docs/devices.md) |
 | `android.hardware.nfc*`, `.se.omapi.*` | c | no NFC service; Windows proximity / smart-card APIs could back parts |
 | `android.hardware.consumerir`, `.uwb`, `.thread_network`, `.bluetooth_le.channel_sounding` | c | no service |

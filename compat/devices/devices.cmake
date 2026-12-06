@@ -17,6 +17,8 @@ target_sources(framework_runtime PRIVATE
   ${CMAKE_SOURCE_DIR}/compat/devices/devices_jni.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/hello_jni.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/hello_win.cc
+  ${CMAKE_SOURCE_DIR}/compat/devices/keywrap_jni.cc
+  ${CMAKE_SOURCE_DIR}/compat/devices/keywrap_win.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/location_win.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/sensors.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/sensors_jni.cc
@@ -26,7 +28,17 @@ target_sources(framework_runtime PRIVATE
   ${CMAKE_SOURCE_DIR}/compat/devices/speech_win.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/speech_recognition_jni.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/speech_recognition_win.cc
+  ${CMAKE_SOURCE_DIR}/compat/devices/winbio_jni.cc
+  ${CMAKE_SOURCE_DIR}/compat/devices/winbio_win.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/winrt.cc)
+# The fingerprint prompt (ADR 0098) is a GDI dialog in the host-dialog style:
+# its file needs GDI, which the project's NOGDI hides. winbio.dll is loaded at
+# run time; user32 and gdi32 are the prompt's.
+# The TPM wrapping key (ADR 0099): ncrypt.dll is loaded at run time too, so
+# nothing new is linked here.
+set_source_files_properties(${CMAKE_SOURCE_DIR}/compat/devices/winbio_win.cc PROPERTIES
+  COMPILE_OPTIONS -UNOGDI)
+target_link_libraries(framework_runtime PUBLIC user32 gdi32)
 target_include_directories(framework_runtime PRIVATE ${CMAKE_SOURCE_DIR}/compat/devices
   ${CMAKE_SOURCE_DIR}/compat/bionic/include)  # gesher/rgba_buffers.h
 target_link_libraries(framework_runtime PUBLIC ole32)

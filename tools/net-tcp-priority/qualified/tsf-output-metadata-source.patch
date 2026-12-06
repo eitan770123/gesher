@@ -1,5 +1,5 @@
 diff --git a/tools/windows4/TsfJobSupervisor.cs b/tools/windows4/TsfJobSupervisor.cs
-index 625be4d5906bb48dd02d6103382fd2e85ac88738..6e1d2673011603de136abbd1a9e7e773b3708bea 100644
+index 625be4d..54b4320 100644
 --- a/tools/windows4/TsfJobSupervisor.cs
 +++ b/tools/windows4/TsfJobSupervisor.cs
 @@ -63,6 +63,7 @@ public static class TsfJobSupervisor {
@@ -26,7 +26,35 @@ index 625be4d5906bb48dd02d6103382fd2e85ac88738..6e1d2673011603de136abbd1a9e7e773
    static string Snapshot(string path,Result r) {
      // Called only after every owned process is gone; at most cap bytes allocated/read.
      using(var file=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.None)) {
-@@ -256,7 +266,7 @@ public static class TsfJobSupervisor {
+@@ -167,6 +177,18 @@ public static class TsfJobSupervisor {
+       return false;
+     } finally { Check(CloseHandle(snapshot),"Close process snapshot"); }
+   }
++
++  // A terminated process can linger briefly in the Toolhelp snapshot after
++  // its handle is signaled: the kernel removes the entry asynchronously,
++  // and the lag grows on a loaded runner. Poll for absence instead of
++  // failing a single stale snapshot; the assertion is unchanged (the PID
++  // must be gone), only the kernel gets a bounded grace period.
++  public static bool WaitToolhelpAbsent(uint pid,int milliseconds) {
++    if(Environment.GetEnvironmentVariable("GITHUB_ACTIONS")!="true") throw new InvalidOperationException("CI only");
++    var end=DateTime.UtcNow.AddMilliseconds(milliseconds);
++    do { if(!TestToolhelpContains(pid)) return true; Thread.Sleep(50); } while(DateTime.UtcNow<end);
++    return !TestToolhelpContains(pid);
++  }
+   public static bool TestParentConsole() {
+     if(Environment.GetEnvironmentVariable("GITHUB_ACTIONS")!="true") throw new InvalidOperationException("CI only");
+     uint[] processes=new uint[256]; uint count=GetConsoleProcessList(processes,(uint)processes.Length);
+@@ -239,7 +261,7 @@ public static class TsfJobSupervisor {
+       bool member; Check(IsProcessInJob(p.Handle,job,out member),"Job identity membership"); p.Member=member;
+       if(raceProtocol!=null && pid==r.DescendantPid) {
+         File.WriteAllText(Path.Combine(raceProtocol,"race-go"),"go");
+-        if(WaitForSingleObject(p.Handle,5000)!=WAIT_OBJECT_0 || TestToolhelpContains(pid)) throw new IOException("Census exit race barrier failed");
++        if(WaitForSingleObject(p.Handle,5000)!=WAIT_OBJECT_0 || !WaitToolhelpAbsent(pid,2000)) throw new IOException("Census exit race barrier failed");
+         Console.WriteLine("TSF_CENSUS_RACE pid="+pid+" live_capture=yes exited=yes toolhelp=absent");
+       }
+       p.Parent=Parent(p.Handle,pid);
+@@ -256,7 +278,7 @@ public static class TsfJobSupervisor {
      if(mainMs<1 || mainMs>45000 || (fault!="" && fault!="terminate-denied" && fault!="query-denied" && fault!="console-invalid" && fault!="console-missing" && fault!="console-changed" && fault!="diag-detached-unlimited" && fault!="diag-console-limited" && fault!="diag-console-unlimited" && fault!="diag-inherit-limited" && fault!="diag-inherit-unlimited")) throw new ArgumentException();
      Result r=new Result(); var owned=new List<IntPtr>();
      IntPtr job=IntPtr.Zero,query=IntPtr.Zero,denied=IntPtr.Zero,root=IntPtr.Zero,thread=IntPtr.Zero;
@@ -35,7 +63,7 @@ index 625be4d5906bb48dd02d6103382fd2e85ac88738..6e1d2673011603de136abbd1a9e7e773
      bool attrsReady=false; string dir=null,stdout=null,stderr=null,protocol=null; bool created=false;
      bool race=arguments=="race";
      bool limited=arguments=="limit";
-@@ -272,6 +282,7 @@ public static class TsfJobSupervisor {
+@@ -272,6 +294,7 @@ public static class TsfJobSupervisor {
        SA sa=new SA {size=Marshal.SizeOf(typeof(SA)),inherit=1};
        output=own(CreateFile(stdout,0x40000000,3,ref sa,1,0x100,IntPtr.Zero));
        error=own(CreateFile(stderr,0x40000000,3,ref sa,1,0x100,IntPtr.Zero));
@@ -43,7 +71,7 @@ index 625be4d5906bb48dd02d6103382fd2e85ac88738..6e1d2673011603de136abbd1a9e7e773
        IntPtr input=own(CreateFile("NUL",0x80000000,3,ref sa,3,0,IntPtr.Zero));
        job=own(CreateJobObject(IntPtr.Zero,null)); query=job; r.JobHandleValue=job.ToInt64();
        Extended limits=new Extended(); limits.basic.flags=0x2000; // KILL_ON_JOB_CLOSE; neither breakaway flag allowed.
-@@ -383,7 +394,7 @@ public static class TsfJobSupervisor {
+@@ -383,7 +406,7 @@ public static class TsfJobSupervisor {
          uint wait=WaitForSingleObject(root,(uint)Math.Min(25,remaining));
          if(wait==WAIT_OBJECT_0) { r.Reason="exit"; break; }
          if(wait!=WAIT_TIMEOUT) throw Native("Root wait");
@@ -52,7 +80,7 @@ index 625be4d5906bb48dd02d6103382fd2e85ac88738..6e1d2673011603de136abbd1a9e7e773
          if(r.StdoutBytes>OutputCap || r.StderrBytes>OutputCap) { r.Reason="output-limit"; break; }
        }
      } catch(Exception ex) { r.Errors.Add(ex.Message); r.Reason="controller-error"; }
-@@ -444,8 +455,8 @@ public static class TsfJobSupervisor {
+@@ -444,8 +467,8 @@ public static class TsfJobSupervisor {
          if(r.JobEmpty && r.TotalProcesses!=r.Processes.Count) r.Errors.Add("Cumulative associations do not match captured unique identities: total="+r.TotalProcesses+" identities="+r.Processes.Count);
          if(limited && r.JobEmpty && r.TotalProcesses!=1) r.Errors.Add("Single-process job accumulated unexpected associations: "+r.TotalProcesses);
        }
@@ -64,7 +92,7 @@ index 625be4d5906bb48dd02d6103382fd2e85ac88738..6e1d2673011603de136abbd1a9e7e773
          } catch(Exception ex) { r.Errors.Add(ex.Message); }
        }
 diff --git a/tools/windows4/test-tsf-job-supervisor.ps1 b/tools/windows4/test-tsf-job-supervisor.ps1
-index 3b0f7ebb636b91859b86797f94136c0b6dccd5fd..6e97087bfa9473d3d28727c1447a5434f545aec4 100644
+index 3b0f7eb..5ddd324 100644
 --- a/tools/windows4/test-tsf-job-supervisor.ps1
 +++ b/tools/windows4/test-tsf-job-supervisor.ps1
 @@ -1,12 +1,12 @@
@@ -82,7 +110,19 @@ index 3b0f7ebb636b91859b86797f94136c0b6dccd5fd..6e97087bfa9473d3d28727c1447a5434
  # The PID is absent from a subsequent process census, but the retained
  # handle still refers to the exact exited child and must expose its parent.
  $start = [Diagnostics.ProcessStartInfo]::new($env:ComSpec, '/d /c pause >nul')
-@@ -35,6 +35,7 @@ $directory = Join-Path $env:RUNNER_TEMP ('tsf-worker-' + [guid]::NewGuid().ToStr
+@@ -20,7 +20,10 @@ try {
+   $raceChild.StandardInput.WriteLine()
+   $raceChild.StandardInput.Close()
+   if (-not $raceChild.WaitForExit(5000) -or $raceChild.ExitCode -ne 0) { throw 'Parent-query control child did not exit normally' }
+-  if ([TsfJobSupervisor]::TestToolhelpContains($racePid)) { throw 'Exited retained child still present in Toolhelp snapshot' }
++  # The kernel removes a terminated process from the Toolhelp snapshot
++  # asynchronously; on a loaded runner the entry can outlive WaitForExit by
++  # a moment. Wait up to 5s for the absence, then fail exactly as before.
++  if (-not [TsfJobSupervisor]::WaitToolhelpAbsent($racePid, 5000)) { throw 'Exited retained child still present in Toolhelp snapshot' }
+   if ([TsfJobSupervisor]::TestRetainedParent($raceHandle, $racePid) -ne [uint32]$PID) { throw 'Retained exited child parent mismatch' }
+   if (-not [TsfJobSupervisor]::TestDeniedParent($raceHandle, $racePid)) { throw 'Parent query accepted a denied handle' }
+   $rejected = $false
+@@ -35,6 +38,7 @@ $directory = Join-Path $env:RUNNER_TEMP ('tsf-worker-' + [guid]::NewGuid().ToStr
  [void][IO.Directory]::CreateDirectory($directory)
  $worker = Join-Path $directory 'TsfJobWorker.exe'
  try {
