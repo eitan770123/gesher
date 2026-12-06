@@ -224,6 +224,12 @@ public final class AndroidKeyStore extends Provider {
         // True once a GKS2 file was read or written: the file is never written back
         // unencrypted, even when the TPM key disappears.
         private static boolean sWrapped;
+        // True when the last master-key computation found the TPM wrapping key
+        // definitively gone (WindowsKeyWrap.keyStatus() == NO_KEY): the GKS2
+        // file's payload can never be decrypted again. Set only by
+        // masterKeyOrNull, cleared at the start of the next computation (and
+        // by the orphaned-store reset).
+        private static boolean sWrappingKeyMissing;
 
         private static File file() {
             try {
@@ -249,10 +255,14 @@ public final class AndroidKeyStore extends Provider {
          * The wrapped key lives in {@link KeystoreWrap#WRAP_FILE} next to the store;
          * when it is missing, a fresh master key is made and wrapped (which creates
          * the app's TPM key). Unwrapping shows Windows' consent prompt once.
+         * When the wrap file exists but the TPM key itself is gone, the failure is
+         * recorded in {@code sWrappingKeyMissing} so the store can be reset
+         * instead of stranded (see {@link #read}).
          */
         private static SecretKey masterKey(File dir, String pkg) {
             if (sMasterTried) return sMasterKey;
             sMasterTried = true;
+            sWrappingKeyMissing = false;
             try {
                 return masterKeyOrNull(dir, pkg);
             } catch (RuntimeException e) {
@@ -286,6 +296,15 @@ public final class AndroidKeyStore extends Provider {
             byte[] raw = wrap.unwrap(pkg, wrapped);
             if (raw == null || raw.length != KeystoreWrap.MASTER_KEY_BYTES) {
                 log("cannot unwrap the master key: the stored keys are not used");
+                if (raw == null
+                        && wrap.keyStatus(pkg) == com.gesher.server.WindowsKeyWrap.NO_KEY) {
+                    // The TPM key itself is gone (not a transient failure): the
+                    // stored keys cannot be recovered. The caller resets the
+                    // orphaned store instead of stranding it forever.
+                    sWrappingKeyMissing = true;
+                    log("the TPM wrapping key for " + pkg
+                            + " is gone: the stored keys cannot be recovered");
+                }
                 return null;
             }
             sMasterKey = KeystoreWrap.masterKeyFromBytes(raw);
@@ -379,7 +398,16 @@ public final class AndroidKeyStore extends Provider {
             if (!f.exists()) return out;
             try {
                 byte[] body = readBody(f);
-                if (body == null) return out;
+                if (body == null) {
+                    // ADR 0099: a GKS2 file whose TPM wrapping key is gone holds
+                    // keys that can never be decrypted again. Delete the orphaned
+                    // wrap file and store file and load an empty store, so the
+                    // next write creates a fresh GKS2 with a fresh master key
+                    // instead of stranding the store forever. Any other unwrap
+                    // failure keeps failing closed, with the file intact.
+                    if (sWrappingKeyMissing) resetOrphanedStore(f);
+                    return out;
+                }
                 DataInputStream in = new DataInputStream(new ByteArrayInputStream(body));
                 int n = in.readInt();
                 CertificateFactory x509 = null;
@@ -474,6 +502,37 @@ public final class AndroidKeyStore extends Provider {
             throw new IOException("not a Gesher key store");
         }
 
+        /**
+         * Deletes an orphaned GKS2 store: its TPM wrapping key is gone, so the
+         * keys it holds are already unreadable — deleting loses nothing that
+         * could be recovered. The statics are reset so the next write creates
+         * a fresh master key and a fresh GKS2 file instead of refusing with
+         * "the TPM key is unavailable".
+         */
+        private static void resetOrphanedStore(File storeFile) {
+            File dir = storeFile.getParentFile();
+            File wrapFile = dir != null ? new File(dir, KeystoreWrap.WRAP_FILE) : null;
+            log("the TPM wrapping key is gone: resetting the orphaned store "
+                    + storeFile + " (its keys cannot be recovered)");
+            if (wrapFile != null) deleteQuietly(wrapFile);
+            deleteQuietly(storeFile);
+            sWrapped = false;
+            sMasterTried = false;
+            sMasterKey = null;
+            sWrappingKeyMissing = false;
+        }
+
+        /** Best effort: a file that cannot be deleted is logged, not fatal. */
+        private static void deleteQuietly(File f) {
+            try {
+                if (java.nio.file.Files.deleteIfExists(f.toPath())) {
+                    log("deleted orphaned " + f);
+                }
+            } catch (IOException | RuntimeException e) {
+                log("cannot delete orphaned " + f + ": " + e);
+            }
+        }
+
         private static void write() {
             if (sFile == null) return;
             // The GKS1 body first (the entry encoding is unchanged), then the
@@ -517,7 +576,10 @@ public final class AndroidKeyStore extends Provider {
                 if (master != null) {
                     file = KeystoreWrap.encrypt(body, master);
                     sWrapped = true;
-                } else if (sWrapped) {
+                } else if (sWrapped || sWrappingKeyMissing) {
+                    // sWrappingKeyMissing: the TPM key is gone but the orphaned
+                    // files could not be reset (or the reset has not run yet).
+                    // Refuse rather than writing the keys back unencrypted.
                     log("the TPM key is unavailable: the keys stay in memory");
                     return;
                 } else {
