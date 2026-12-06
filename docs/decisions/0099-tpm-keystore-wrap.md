@@ -94,6 +94,11 @@ active — without one, nothing below changes and the sensor stays Class 2.
    `getLastAuthenticationTime` returns, so the keystore in the app process
    compares against the same clock.
 2. **The keystore checks the token before releasing an auth-bound key.**
+   (Corrected 2026-12-06 — see the correction section below: the release-time
+   check was removed because it breaks real apps; the token check now lives
+   only in `AuthGate`, kept for phase 3, and in `AuthService.start` for
+   `operationId`. The rest of this item describes the gate as it was built
+   and as `AuthGate` still implements it.)
    `AuthGate` (`app/java/com/gesher/app/AuthGate.java`, in the app
    process) asks the `auth` service for the last authentication time and
    applies the gate: the store must be TPM-wrapped (`isHardwareBacked`)
@@ -141,6 +146,46 @@ active — without one, nothing below changes and the sensor stays Class 2.
    without Hello, the sensor reports Class 2 and `operationId` is refused
    — a clean failure, never a false STRONG claim.
 
+## Phase 2 correction: no auth check at getKey/getEntry (2026-12-06)
+
+Phase 2 as shipped in v0.2.0 checked the token at release time:
+`AndroidKeyStore.Spi.engineGetKey`/`engineGetEntry` refused an auth-bound
+key without a fresh token from a TPM-wrapped store. That deviates from real
+Android: AOSP's `AndroidKeyStoreSpi` returns the key at `getKey` and
+enforces user authentication at Cipher/Signature/Mac init (operation time),
+throwing `UserNotAuthenticatedException` there. Real apps rely on it:
+Discount (`com.ideomobile.discount`) reads its saved password with
+`KeyStore.getKey` when its settings screen opens, without showing a
+`BiometricPrompt` first — so no fresh token exists and the key was refused
+every time, which is exactly the "Discount Touch turns itself off" fault
+seen on 0.2.0 (the TPM wrap itself worked; the refusal was the gate).
+
+The fix removes the release-time check: `engineGetKey` and `engineGetEntry`
+return the key/entry directly, like AOSP. What stays:
+
+- The requirement is still recorded from the spec/`KeyProtection` and
+  persisted in the auth table (phase 3 needs it).
+- Keys at rest are still encrypted: GKS2 under the TPM-wrapped master key
+  is unchanged — the file on disk is still only readable after a Hello
+  unwrap, once per process.
+- The login CryptoObject flow is still gated: `AuthService.start` approves
+  an `operationId` only with a fresh operation token (60 s). `AuthGate`
+  itself is kept, logic unchanged, for phase 3 use-time enforcement, and
+  its logic is covered by direct contract tests
+  (`KeystoreAuthContracts.gateLogic`).
+
+The honest trade-off: until phase 3, an auth-bound key handed to its own
+app at `getKey` can be used by that app's process without a fresh
+authentication — the software provider has no use-time hook. That is the
+same exposure AOSP accepts for a software keystore, and it is bounded by
+the process: only the app that owns the keystore file gets the key, and
+the file itself stays TPM-encrypted at rest. Per-use/per-operation
+enforcement still needs phase 3 (KeyMint/keystore2). The
+`docs/decisions/0091-biometric-and-device-credential-via-windows-hello.md`
+sentence "`AndroidKeyStore` enforces `setUserAuthenticationRequired`
+through `AuthGate`" is now stale and should be corrected with the same
+wording when that ADR is next touched.
+
 ## The JNI bridge
 
 `com.gesher.server.WindowsKeyWrap` (`app/java/com/gesher/server/WindowsKeyWrap.java`,
@@ -181,10 +226,12 @@ toolchain's header version.
   tamper behavior, the wrap-file codec, master-key generation.
 - Phase 2: `tools/test_keystore_auth_tokens.py` (host JVM, CI, in
   `artifact-preflight` next to `test_auth_service_contracts.py`): the
-  spec's requirement being recorded, the two gates (TPM-wrapped store,
-  fresh token), the validity window and per-use consumption, KeyProtection
-  imports, key pairs, and the auth table's persistence, legacy files and
-  corrupt tables. `tests/biometrics/AuthServiceContracts.java.in` gained
+  spec's requirement being recorded, getKey/getEntry releasing an
+  auth-required key without a token (AOSP parity, release-time correction
+  2026-12-06), `AuthGate`'s own logic tested directly (the two gates —
+  TPM-wrapped store, fresh token — the validity window and per-use
+  consumption), KeyProtection imports, key pairs, and the auth table's
+  persistence, legacy files and corrupt tables. `tests/biometrics/AuthServiceContracts.java.in` gained
   the `tokens()` tests: Class 2 without a TPM, STRONG with one,
   `operationId` refused without a token and approved with one, the same
   rule for the credential path.
@@ -192,9 +239,11 @@ toolchain's header version.
   appears on unwrap (and only there), the key is really hardware-backed
   (the impl-type check), a clean reinstall migrates GKS1 → GKS2, and a
   canceled prompt leaves the keys in memory without writing GKS1 back.
-  And for phase 2: a real fingerprint match releases an auth-bound key,
-  a canceled prompt does not, and Bit offers the fingerprint only when
-  the TPM path is live.
+  And for phase 2: a real fingerprint match approves a CryptoObject
+  `operationId`, a canceled prompt does not, and Bit offers the fingerprint
+  only when the TPM path is live. (Before the 2026-12-06 correction this
+  paragraph also said a fingerprint match "releases an auth-bound key" —
+  release is no longer gated, so that is no longer the check.)
 
 ## Consequences
 
@@ -204,12 +253,13 @@ toolchain's header version.
 - The first unwrap in a process prompts the user once; a canceled prompt
   means the app's keys are unavailable until the process restarts.
 - Phase 2: on a machine with a TPM, the fingerprint is reported
-  `BIOMETRIC_STRONG` and an auth-bound key is released only after a fresh
-  authentication; without a TPM the sensor stays Class 2 and auth-bound
-  keys are created but never released (fail at use, not at generation —
-  see ADR 0091 open question 4). An auth-bound key made on a TPM machine
-  is not usable on a machine without one, and a key made before phase 2
-  carries no requirement and keeps working as before.
+  `BIOMETRIC_STRONG`. An auth-bound key is released at `getKey`/`getEntry`
+  without a token, like AOSP (release-time correction 2026-12-06); the
+  requirement is recorded and enforced at CryptoObject time
+  (`AuthService.start`, fresh operation token) and, per use, in phase 3.
+  Without a TPM the sensor stays Class 2. An auth-bound key made on a TPM
+  machine is not usable on a machine without one, and a key made before
+  phase 2 carries no requirement and keeps working as before.
 - `docs/system-features.md`: the hardware-keystore row now says the keys
   at rest are TPM-wrapped when a TPM is present; a TPM-backed KeyMint
   would still be needed for attestation.
