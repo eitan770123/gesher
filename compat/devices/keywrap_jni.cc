@@ -129,10 +129,26 @@ jbyteArray WindowsKeyWrap_unwrap(JNIEnv* env, jclass, jstring packageName, jbyte
   return CopyOut(env, plain);
 }
 
+jint WindowsKeyWrap_keyStatus(JNIEnv* env, jclass, jstring packageName, jintArray hrOut) {
+  wchar_t name[128];
+  if (!KeyName(env, packageName, name, 128)) {
+    SetInt(env, hrOut, 0, static_cast<jint>(E_INVALIDARG));
+    return kError;
+  }
+  HRESULT hr = S_OK;
+  // The native Status values match WindowsKeyWrap.java's constants (READY 0,
+  // NO_PROVIDER 1, NO_KEY 2, NOT_HARDWARE 3, CANCELED 4, ERROR 5), so the
+  // status is returned as-is. No key is created and nothing prompts.
+  keywrap::Status status = keywrap::KeyStatus(name, &hr);
+  SetInt(env, hrOut, 0, static_cast<jint>(hr));
+  return static_cast<jint>(status);
+}
+
 const JNINativeMethod gMethods[] = {
     {"nativeStatus", "([I)I", GESHER_JNI(WindowsKeyWrap_status)},
     {"nativeWrap", "(Ljava/lang/String;[B[I)[B", GESHER_JNI(WindowsKeyWrap_wrap)},
     {"nativeUnwrap", "(Ljava/lang/String;[B[I)[B", GESHER_JNI(WindowsKeyWrap_unwrap)},
+    {"nativeKeyStatus", "(Ljava/lang/String;[I)I", GESHER_JNI(WindowsKeyWrap_keyStatus)},
 };
 
 }  // namespace
