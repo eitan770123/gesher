@@ -10,8 +10,8 @@ permissions: {}
 jobs:
   publish:
     if: >-
-      github.repository == 'gesher-runtime/gesher' &&
-      github.workflow_ref == 'gesher-runtime/gesher/.github/workflows/publish-release.yml@refs/heads/main' &&
+      github.repository == 'eitan770123/gesher' &&
+      github.workflow_ref == 'eitan770123/gesher/.github/workflows/publish-release.yml@refs/heads/main' &&
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.head_repository.id == github.event.repository.id &&
