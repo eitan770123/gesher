@@ -186,12 +186,69 @@ sentence "`AndroidKeyStore` enforces `setUserAuthenticationRequired`
 through `AuthGate`" is now stale and should be corrected with the same
 wording when that ADR is next touched.
 
+## Orphaned-store reset (2026-12-06)
+
+Seen on a real machine (Discount, 2026-12-06): the TPM wrapping key
+`Gesher-KeyWrap-com.ideomobile.discount` was gone — the wrap had succeeded
+at 03:59:53 and the key was missing at 13:08, with no Gesher call that
+could have deleted it — while the GKS2 store file and the wrap file were
+still on disk. The store then failed every load (`unwrap failed: status 2`,
+`NTE_BAD_KEYSET`) and refused every write ("the TPM key is unavailable"),
+so the app could never store a key again: stranded forever, with no
+recovery path.
+
+The store now self-heals, but only on the one failure that proves the keys
+are already unrecoverable: the GKS2 payload cannot be unwrapped **and**
+`WindowsKeyWrap.keyStatus()` answers `NO_KEY` (the provider opens, the key
+by that name does not exist). Then, at load, the orphaned wrap file and the
+GKS2 store file are deleted and the store loads empty; the next write
+creates a fresh master key and a fresh GKS2 file. What is lost: the stored
+keys — they were already unreadable, deleting the files loses nothing that
+could be recovered. What survives: everything else (the app's data, its
+other files); the next Touch enable stores a fresh key and works.
+
+What does **not** reset: any other unwrap failure — a canceled Hello
+prompt, a transient TPM error, a provider that does not open, a key that
+exists but is not hardware-backed, a corrupt wrap file or a decrypt
+failure. Those keep failing closed with the file intact, exactly as
+before, because the keys may still be recoverable. And a write still
+refuses to fall back to GKS1 when the last computation found the key
+missing, so a reset that could not delete its files never silently drops
+the hardware protection.
+
+A second, different failure appeared the same day on a fresh Discount
+install (2026-12-06, 13:23–13:24): the wrap **succeeded** (a new TPM key
+was created), but the unwrap one minute later failed with
+`NCryptDecrypt failed: 0x80280084` (`TPM_20_E_VALUE` — the TPM's OAEP
+padding/size check), status 5. The key was found this time — no `kNoKey` —
+so the orphaned-store reset deliberately does **not** trigger on it, and
+no unwrap has ever succeeded on this machine. The keywrap layer now logs
+what is needed to tell the causes apart: at wrap time the wrapped blob's
+length and the SHA-256 of the exported public key; at unwrap time the
+incoming blob's length and the same public-key hash, so the two keys can
+be compared from the logs; and the decrypt size query is logged
+separately from the real decrypt, with a direct-decrypt fallback into a
+fixed 256-byte buffer when the size query fails, which also tests whether
+the Platform Crypto Provider's size query is itself the problem.
+
+`keyStatus()` is the new native: it opens the existing key and answers its
+status, without creating anything and without prompting (it reuses
+`OpenExistingKey`, so a missing key stays silent in the log). The
+diagnostics added with it — `AuthService.canAuthenticate`,
+`fingerprintStatus` and `start()` log the question and the answer, and
+`AuthServiceHost.isTpmAvailable()` logs the TPM answer the one time it is
+computed — are there because Bit hides its fingerprint option with no
+trace at all: the next log read must show whether the app asked, what the
+strength and the reader state were, and what the answer was.
+
 ## The JNI bridge
 
 `com.gesher.server.WindowsKeyWrap` (`app/java/com/gesher/server/WindowsKeyWrap.java`,
 `compat/devices/keywrap_jni.cc`): `status()` (provider opens: a TPM is
 present; creates nothing, never prompts), `wrap(packageName, plain)`,
-`unwrap(packageName, wrapped)`. Public, because the provider runs in app
+`unwrap(packageName, wrapped)`, `keyStatus(packageName)` (the wrapping key's
+status, without creating it and without prompting — the orphaned-store
+reset's trigger, 2026-12-06). Public, because the provider runs in app
 processes, in another package. Registered by `register_gesher_devices`
 (`devices_jni.cc`), so every process has the natives. `ncrypt.dll` is
 loaded at run time (the winbio pattern); llvm-mingw's `ncrypt.h` was
@@ -210,10 +267,14 @@ toolchain's header version.
   software provider, because `getKey` is the release point and there is
   no use-time hook. True operation binding, and externally verifiable
   attestation, need phase 3.
-- **No recovery.** If the TPM key is deleted (or the machine is replaced),
-  the wrapped master key is unrecoverable and the stored keys are lost.
-  That is the point of hardware binding, and it must be told to the user
-  before the first GKS2 write on a real machine.
+- **No recovery of the keys.** If the TPM key is deleted (or the machine is
+  replaced), the wrapped master key is unrecoverable and the stored keys
+  are lost. That is the point of hardware binding, and it must be told to
+  the user before the first GKS2 write on a real machine. What the
+  orphaned-store reset (2026-12-06) adds is recovery of the *store*: when
+  the key is definitively gone, the unreadable files are deleted and the
+  store restarts empty, so the app can store fresh keys again instead of
+  staying stranded forever.
 
 ## Verification
 
@@ -239,6 +300,11 @@ toolchain's header version.
   appears on unwrap (and only there), the key is really hardware-backed
   (the impl-type check), a clean reinstall migrates GKS1 → GKS2, and a
   canceled prompt leaves the keys in memory without writing GKS1 back.
+  And for the orphaned-store reset (2026-12-06): with a GKS2 store on disk,
+  delete the app's TPM wrapping key (the native `DeleteKey`, test-only) and
+  relaunch the app — the store must reset to empty, the next stored key
+  must write a fresh GKS2, and no GKS1 fallback may appear; a canceled
+  prompt or a disabled TPM must still fail closed with the file intact.
   And for phase 2: a real fingerprint match approves a CryptoObject
   `operationId`, a canceled prompt does not, and Bit offers the fingerprint
   only when the TPM path is live. (Before the 2026-12-06 correction this

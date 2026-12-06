@@ -22,7 +22,7 @@ namespace gesher::devices::keywrap {
 enum class Status {
   kReady,       // the key exists (or was created) and the operation worked
   kNoProvider,  // no TPM / the Platform Crypto Provider is unavailable
-  kNoKey,       // no wrapping key by this name (unwrap and delete only)
+  kNoKey,       // no wrapping key by this name (unwrap, delete and key status only)
   kNotHardware, // the provider's key is not hardware-backed after all
   kCanceled,    // the user dismissed Windows' consent prompt
   kError,       // a Windows call failed (*hr says which)
@@ -47,6 +47,13 @@ Status Wrap(const wchar_t* keyName, const uint8_t* plain, size_t plainLen,
 // Unwraps with the TPM-held private part. Shows Windows' consent prompt.
 Status Unwrap(const wchar_t* keyName, const uint8_t* wrapped, size_t wrappedLen,
               std::vector<uint8_t>* plain, HRESULT* hr);
+
+// Whether the wrapping key exists, without creating it and without prompting:
+// kReady when it exists and is hardware-backed, kNoKey when no key by this
+// name exists, kNotHardware / kNoProvider / kError otherwise. The keystore
+// uses it to tell a wrapping key that is gone (its store is orphaned) from a
+// transient unwrap failure.
+Status KeyStatus(const wchar_t* keyName, HRESULT* hr);
 
 // Deletes the wrapping key. Tests only: the keystore never calls this.
 Status DeleteKey(const wchar_t* keyName, HRESULT* hr);

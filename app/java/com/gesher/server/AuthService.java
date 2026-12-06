@@ -266,7 +266,13 @@ public final class AuthService extends IAuthService.Default {
     public int canAuthenticate(String opPackageName, int userId, int authenticators) {
         checkUser(userId);
         validate(authenticators);
-        return toBiometricManager(toBiometricConstant(status(authenticators, userId)[1]));
+        int result = toBiometricManager(toBiometricConstant(status(authenticators, userId)[1]));
+        // Diagnostic (2026-12-06): apps like Bit hide the fingerprint option when
+        // this answers an error, with no trace of why — log the question and the
+        // answer. Package names and authenticator masks are not secrets.
+        SystemServer.log("auth: canAuthenticate " + opPackageName + " authenticators="
+                + authenticators + " -> " + result);
+        return result;
     }
 
     @Override
@@ -458,6 +464,10 @@ public final class AuthService extends IAuthService.Default {
         int[] status = status(session.authenticators, session.userId);
         if (status[1] != AUTHENTICATOR_OK) {
             // getPreAuthenticateStatus: the current prompt, if any, keeps running.
+            // Diagnostic (2026-12-06): log the refusal, so a prompt that never
+            // appears leaves a trace of why.
+            SystemServer.log("auth: start refused: pre-auth status " + status[1]
+                    + " (operationId=" + session.operationId + ")");
             error(session, status[0], toBiometricConstant(status[1]));
             return;
         }
@@ -467,6 +477,8 @@ public final class AuthService extends IAuthService.Default {
             // software keystore would already have handed the key out at getKey, so the
             // prompt could bind nothing; without a TPM no key is hardware-bound at all.
             // The current prompt, if any, keeps running, as for a pre-authentication failure.
+            SystemServer.log("auth: start refused: key-bound prompt without a fresh token"
+                    + " (operationId=" + session.operationId + ")");
             error(session, status[0], BiometricConstants.BIOMETRIC_ERROR_HW_UNAVAILABLE);
             return;
         }
@@ -481,10 +493,14 @@ public final class AuthService extends IAuthService.Default {
             int unusable = lockedOut() ? BiometricConstants.BIOMETRIC_ERROR_LOCKOUT
                     : BiometricConstants.BIOMETRIC_SUCCESS;
             if (unusable == BiometricConstants.BIOMETRIC_SUCCESS) {
+                SystemServer.log("auth: start fingerprint prompt (operationId="
+                        + session.operationId + ")");
                 startFingerprint(session, credential);
                 return;
             }
             if (!credential) {
+                SystemServer.log("auth: start refused: fingerprint locked out (operationId="
+                        + session.operationId + ")");
                 error(session, BiometricAuthenticator.TYPE_FINGERPRINT, unusable);
                 return;
             }
@@ -492,12 +508,16 @@ public final class AuthService extends IAuthService.Default {
         }
         int unavailable = unavailable(session);
         if (unavailable != BiometricConstants.BIOMETRIC_SUCCESS) {
+            SystemServer.log("auth: start refused: credential unavailable " + unavailable
+                    + " (operationId=" + session.operationId + ")");
             error(session, BiometricAuthenticator.TYPE_CREDENTIAL, unavailable);
             return;
         }
         if (!link(session)) return;
         synchronized (mLock) {
             mSession = session;
+            SystemServer.log("auth: start credential prompt (operationId="
+                    + session.operationId + ")");
             verifyCredential(session);
         }
     }
@@ -777,14 +797,24 @@ public final class AuthService extends IAuthService.Default {
      */
     private int fingerprintStatus(int authenticators) {
         int availability = fingerprintAvailability();
-        if (availability == WindowsFingerprintBackend.NO_HARDWARE) return BIOMETRIC_NO_HARDWARE;
-        int requested = authenticators & Authenticators.BIOMETRIC_MIN_STRENGTH;
-        if ((fingerprintStrength() & ~requested) != 0) return BIOMETRIC_INSUFFICIENT_STRENGTH;
-        if (availability == WindowsFingerprintBackend.NOT_ENROLLED) return BIOMETRIC_NOT_ENROLLED;
-        if (availability != WindowsFingerprintBackend.AVAILABLE) {
-            return BIOMETRIC_HARDWARE_NOT_DETECTED;
+        int strength = fingerprintStrength();
+        int result;
+        if (availability == WindowsFingerprintBackend.NO_HARDWARE) {
+            result = BIOMETRIC_NO_HARDWARE;
+        } else if ((strength & ~(authenticators & Authenticators.BIOMETRIC_MIN_STRENGTH)) != 0) {
+            result = BIOMETRIC_INSUFFICIENT_STRENGTH;
+        } else if (availability == WindowsFingerprintBackend.NOT_ENROLLED) {
+            result = BIOMETRIC_NOT_ENROLLED;
+        } else if (availability != WindowsFingerprintBackend.AVAILABLE) {
+            result = BIOMETRIC_HARDWARE_NOT_DETECTED;
+        } else {
+            result = AUTHENTICATOR_OK;
         }
-        return AUTHENTICATOR_OK;
+        // Diagnostic (2026-12-06): the strength and the reader state decide
+        // whether an app offers fingerprint at all — log them with the answer.
+        SystemServer.log("auth: fingerprint status authenticators=" + authenticators
+                + " strength=" + strength + " availability=" + availability + " -> " + result);
+        return result;
     }
 
     /**
