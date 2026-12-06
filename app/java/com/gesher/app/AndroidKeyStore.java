@@ -72,11 +72,18 @@ import javax.security.auth.x500.X500Principal;
  * unwrap — Windows asks for Hello on every unwrap, once per process. Without
  * a TPM the file stays GKS1, unencrypted, as before: the Windows user's
  * profile protects it, nothing binds it to the hardware or to the user's
- * authentication. User authentication from the spec is enforced (ADR 0099 phase 2):
- * a key that requires it leaves the store only with a fresh auth token (AuthGate),
- * and only from a TPM-wrapped store. Purposes, StrongBox and attestation are still
- * not enforced. Before the app's Application exists, keys are kept in memory and
- * written to the file once it does.
+ * authentication. The user-authentication requirement from the spec is
+ * recorded on the entry (ADR 0099 phase 2), but {@code getKey} and
+ * {@code getEntry} release the key without checking it — like AOSP's
+ * AndroidKeyStoreSpi, which enforces authentication at Cipher/Signature/Mac
+ * init (operation time), not at release time. Checking it at release broke
+ * real apps (Discount reads its saved password without a prior prompt, so
+ * no fresh token exists). Authentication is enforced at CryptoObject time
+ * by {@code AuthService.start}'s fresh-operation-token check; per-use
+ * enforcement at the key's use needs phase 3 (KeyMint/keystore2).
+ * Purposes, StrongBox and attestation are still not enforced. Before the
+ * app's Application exists, keys are kept in memory and written to the
+ * file once it does.
  */
 public final class AndroidKeyStore extends Provider {
     private static final long serialVersionUID = 1L;
@@ -130,7 +137,9 @@ public final class AndroidKeyStore extends Provider {
         final Key key;               // SECRET, PRIVATE
         final Certificate[] chain;   // PRIVATE: the key's chain; TRUSTED: the certificate
         final Date created;
-        /** Whether the key needs user authentication to leave the store (ADR 0099 phase 2). */
+        /** Whether the key needs user authentication to be used (ADR 0099 phase 2).
+         * Recorded for phase 3 (use-time enforcement); {@code getKey}/{@code getEntry}
+         * release the key without checking it, like AOSP. */
         final boolean authRequired;
         /** Seconds an authentication stays fresh for this key; at most 0: every use. */
         final int authValiditySeconds;
@@ -396,8 +405,8 @@ public final class AndroidKeyStore extends Provider {
                 }
                 // ADR 0099 phase 2: the auth table follows the entries (nothing for a file
                 // without auth-bound keys, so old files read exactly as before). A corrupt
-                // table drops the whole read: entries without their requirements would be
-                // released without authentication.
+                // table drops the whole read: entries without their requirements would
+                // lose the phase-3 enforcement data.
                 try {
                     readAuthTable(in, out);
                 } catch (IOException e) {
@@ -407,7 +416,8 @@ public final class AndroidKeyStore extends Provider {
             } catch (IOException | java.security.GeneralSecurityException e) {
                 // A file that cannot be read whole yields no keys at all: a partial
                 // read could hold an auth-bound key before its auth table was read,
-                // and releasing it without authentication would defeat phase 2.
+                // and using it without its recorded requirement would lose the
+                // phase-3 enforcement data.
                 log("cannot read " + f + ", its keys are not used: " + e);
                 return new LinkedHashMap<>();
             }
@@ -584,11 +594,12 @@ public final class AndroidKeyStore extends Provider {
                 throws NoSuchAlgorithmException, UnrecoverableKeyException {
             Entry e = alias != null ? Store.get(alias) : null;
             if (e == null || e.key == null) return null;
-            if (e.authRequired) {
-                // ADR 0099 phase 2: the key leaves the store only with a fresh token, from
-                // a TPM-wrapped store. Certificates are public and are not gated.
-                AuthGate.requireRelease(e.authAuthenticators, e.authValiditySeconds, alias);
-            }
+            // ADR 0099, release-time correction (2026-12-06): like AOSP's
+            // AndroidKeyStoreSpi, the key is returned without an authentication
+            // check — real apps (Discount) read a saved key without a prior
+            // prompt, and AOSP enforces authentication at Cipher/Signature/Mac
+            // init instead. The requirement stays recorded on the entry for
+            // phase 3. Certificates are public and were never gated.
             return e.key;
         }
 
@@ -709,11 +720,9 @@ public final class AndroidKeyStore extends Provider {
                 throws KeyStoreException, NoSuchAlgorithmException, UnrecoverableEntryException {
             Entry e = alias != null ? Store.get(alias) : null;
             if (e == null) return null;
-            if (e.authRequired && !AuthGate.authorizesRelease(
-                    e.authAuthenticators, e.authValiditySeconds, alias)) {
-                throw new UnrecoverableEntryException("user authentication required for " + alias
-                        + ": no fresh authentication, or the store is not TPM-wrapped");
-            }
+            // ADR 0099, release-time correction (2026-12-06): like AOSP, the entry
+            // is returned without an authentication check; enforcement is at
+            // CryptoObject time (AuthService.start) and, per use, in phase 3.
             switch (e.kind) {
                 case SECRET:
                     return new KeyStore.SecretKeyEntry((SecretKey) e.key);
@@ -726,8 +735,9 @@ public final class AndroidKeyStore extends Provider {
 
         /**
          * Imports a key or certificate. A KeyProtection that requires user authentication
-         * is recorded on the entry (ADR 0099 phase 2); the key is then released only
-         * with a fresh token.
+         * is recorded on the entry (ADR 0099 phase 2); the key is released at
+         * getKey/getEntry like AOSP, and the requirement is enforced at use time
+         * (CryptoObject, phase 3).
          */
         @Override
         public void engineSetEntry(String alias, KeyStore.Entry entry,
@@ -817,7 +827,7 @@ public final class AndroidKeyStore extends Provider {
             bits = size;
             this.random = random != null ? random : new SecureRandom();
             // ADR 0099 phase 2: the spec's user-authentication requirement is recorded on
-            // the entry; the key is released only with a fresh token (AuthGate).
+            // the entry for phase 3; getKey releases the key without checking it (AOSP).
             requirement = requirement(spec.isUserAuthenticationRequired(),
                     spec.getUserAuthenticationValidityDurationSeconds());
         }
@@ -923,7 +933,7 @@ public final class AndroidKeyStore extends Provider {
                 notBefore = spec.getCertificateNotBefore();
                 notAfter = spec.getCertificateNotAfter();
                 // ADR 0099 phase 2: the spec's user-authentication requirement is recorded
-                // on the entry; the key is released only with a fresh token (AuthGate).
+                // on the entry for phase 3; getKey releases the key without checking it (AOSP).
                 requirement = requirement(spec.isUserAuthenticationRequired(),
                         spec.getUserAuthenticationValidityDurationSeconds());
             } else if (params instanceof android.security.KeyPairGeneratorSpec) {

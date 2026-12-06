@@ -10,17 +10,27 @@ import java.util.Map;
 
 /**
  * The keystore's side of the auth token (ADR 0099 phase 2): whether a key that requires
- * user authentication may leave the store.
+ * user authentication may be released.
+ *
+ * <p>Release-time correction (2026-12-06): this gate is no longer consulted by
+ * {@code AndroidKeyStore}'s {@code engineGetKey}/{@code engineGetEntry}. Real Android
+ * (AOSP's AndroidKeyStoreSpi) returns the key at {@code getKey} and enforces
+ * authentication at Cipher/Signature/Mac init; the release-time check broke real
+ * apps (Discount reads its saved password without a prior prompt, so no fresh
+ * token exists). {@code AuthGate} is kept, unchanged in logic, for phase 3
+ * use-time enforcement, and its logic is covered by direct contract tests
+ * ({@code KeystoreAuthContracts.gateLogic}). Until phase 3, authentication is
+ * enforced at CryptoObject time by {@code AuthService.start}'s
+ * fresh-operation-token check.
  *
  * <p>On a device, keystore2 holds the operation and Gatekeeper holds the token; the
  * keystore service checks both before the operation runs. Gesher has neither, and the
- * provider runs in the app's own process, so the check happens here, at the only point
- * key material leaves the store ({@code engineGetKey}/{@code engineGetEntry}): the
- * provider asks the system server's {@code auth} service — the existing
- * {@code IAuthService.getLastAuthenticationTime} (no new binder method; AOSP's AIDL is
- * generated, and the timestamp is all the provider needs) — whether the user
- * authenticated with the required authenticators, and whether that authentication is
- * still fresh for the key's validity window.
+ * provider runs in the app's own process, so — when phase 3 wires it in — the check
+ * happens here, at the use of the key: the provider asks the system server's
+ * {@code auth} service — the existing {@code IAuthService.getLastAuthenticationTime}
+ * (no new binder method; AOSP's AIDL is generated, and the timestamp is all the
+ * provider needs) — whether the user authenticated with the required authenticators,
+ * and whether that authentication is still fresh for the key's validity window.
  *
  * <p>Two gates, both must hold (this is what makes a STRONG claim honest):
  * <ol>

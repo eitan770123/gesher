@@ -8,10 +8,12 @@ a temp data directory, a KeyGenParameterSpec/KeyProtection builder). There is no
 TPM on the host: WindowsKeyWrap's stand-in reports no natives, so the store
 stays GKS1 and the TPM-wrapped side of the gate is simulated with AuthGate's
 test override (the GKS2 bytes the auth table lives in are covered by
-KeyWrapContracts). Tests cover the spec's requirement being recorded, the two
-gates (TPM-wrapped store, fresh token), the validity window and per-use
-consumption, KeyProtection imports, key pairs, and the auth table's persistence,
-legacy files and corrupt tables.
+KeyWrapContracts). Tests cover the spec's requirement being recorded,
+getKey/getEntry releasing an auth-required key without a token (AOSP parity,
+release-time correction 2026-12-06), AuthGate's own logic tested directly
+(the two gates — TPM-wrapped store, fresh token — the validity window and
+per-use consumption), KeyProtection imports, key pairs, and the auth table's
+persistence, legacy files and corrupt tables.
 Use --source-ref to run the contracts against another revision of the sources.
 """
 from __future__ import annotations
