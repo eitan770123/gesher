@@ -58,8 +58,14 @@ using EncryptFn = SECURITY_STATUS(WINAPI*)(NCRYPT_KEY_HANDLE, PBYTE, DWORD, VOID
                                            DWORD*, DWORD);
 using DecryptFn = SECURITY_STATUS(WINAPI*)(NCRYPT_KEY_HANDLE, PBYTE, DWORD, VOID*, PBYTE, DWORD,
                                            DWORD*, DWORD);
+// NCryptExportKey takes eight arguments: the fourth is the NCryptBufferDesc*
+// parameter list (unused here, always null). Declaring it with seven shifted
+// every later argument by one: the output buffer was null, its size was the
+// low half of a stack address, the result pointer was null and the flags were
+// whatever was on the stack, and the Platform Crypto Provider crashed inside
+// PCPKsp.dll the first time an app wrapped a new master key.
 using ExportKeyFn = SECURITY_STATUS(WINAPI*)(NCRYPT_KEY_HANDLE, NCRYPT_KEY_HANDLE, LPCWSTR,
-                                             PBYTE, DWORD, DWORD*, DWORD);
+                                             VOID*, PBYTE, DWORD, DWORD*, DWORD);
 using DeleteKeyFn = SECURITY_STATUS(WINAPI*)(NCRYPT_KEY_HANDLE, DWORD);
 using FreeObjectFn = SECURITY_STATUS(WINAPI*)(NCRYPT_HANDLE);
 
@@ -375,10 +381,10 @@ bool PublicKeyHash(const Api* api, NCRYPT_KEY_HANDLE key, char out[65]) {
   if (api->ExportKey == nullptr) return false;
   DWORD size = 0;
   SECURITY_STATUS result =
-      api->ExportKey(key, 0, kRsaPublicBlob, nullptr, 0, &size, 0);
+      api->ExportKey(key, 0, kRsaPublicBlob, nullptr, nullptr, 0, &size, 0);
   if (result != ERROR_SUCCESS || size == 0 || size > 4096) return false;
   std::vector<uint8_t> blob(size);
-  result = api->ExportKey(key, 0, kRsaPublicBlob, blob.data(), size, &size, 0);
+  result = api->ExportKey(key, 0, kRsaPublicBlob, nullptr, blob.data(), size, &size, 0);
   if (result != ERROR_SUCCESS) return false;
   uint8_t digest[32];
   Sha256(blob.data(), blob.size(), digest);
