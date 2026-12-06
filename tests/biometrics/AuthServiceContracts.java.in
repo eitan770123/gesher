@@ -400,8 +400,8 @@ public final class AuthServiceContracts {
         r = new Receiver("c");
         service.authenticate(new Token(), 0x1234L, 0, r, "com.example.bank", prompt(CRED));
         host.drain();
-        check(backend.requests.isEmpty() && r.calls.equals(List.of("error(1,1,0)")),
-                "a keystore-bound request (operationId) without a TPM and a fresh token: HW_UNAVAILABLE");
+        check(backend.requests.size() == 1 && r.calls.isEmpty(),
+                "a keystore-bound request (operationId) is prompted like any other");
         backend.verifyThrows = new IllegalStateException("no window");
         r = new Receiver("d");
         start(r, new Token(), prompt(CRED));
@@ -411,7 +411,7 @@ public final class AuthServiceContracts {
         Receiver after = new Receiver("e");
         start(after, new Token(), prompt(CRED));
         host.drain();
-        check(backend.requests.size() == 1 && after.calls.isEmpty(), "the service recovers after a failed start");
+        check(backend.requests.size() == 2 && after.calls.isEmpty(), "the service recovers after a failed start");
 
         // A result from Windows' own thread.
         fresh(true, true);
@@ -714,8 +714,8 @@ public final class AuthServiceContracts {
         r = new Receiver("k2");
         service.authenticate(new Token(), 77L, 0, r, "com.example.bank", prompt(WEAK));
         host.drain();
-        check(reader.requests.isEmpty() && r.calls.equals(List.of("error(2,1,0)")),
-                "a keystore operation asking WEAK without a TPM and a fresh token: HW_UNAVAILABLE");
+        check(reader.requests.size() == 1 && r.calls.isEmpty(),
+                "a keystore operation asking WEAK is prompted like any other");
     }
 
     // --- auth tokens (ADR 0099 phase 2): the TPM makes the reader Strong ---------------
@@ -738,8 +738,8 @@ public final class AuthServiceContracts {
         r = new Receiver("w2");
         service.authenticate(new Token(), 77L, 0, r, "com.example.bank", prompt(WEAK));
         host.drain();
-        check(reader.requests.size() == 1 && r.calls.equals(List.of("error(2,1,0)")),
-                "no TPM: an operationId prompt is refused even with a fresh token");
+        check(reader.requests.size() == 2 && r.calls.isEmpty(),
+                "no TPM: an operationId prompt asks the reader again");
 
         // With a TPM the reader is Strong: the match answers STRONG too.
         freshReader(false, WindowsFingerprintBackend.AVAILABLE);
@@ -761,56 +761,34 @@ public final class AuthServiceContracts {
         check(strongTime > 0, "TPM: the Strong match is recorded for STRONG");
         check(service.getLastAuthenticationTime(0, WEAK) == strongTime,
                 "TPM: a Strong match also answers WEAK, at the same time");
-        // A key-bound prompt without a prior authentication is refused...
+        // A key-bound prompt (a CryptoObject) runs like any other: the app's keystore
+        // operation carries the handle, nothing has to be authenticated before it.
         freshReader(false, WindowsFingerprintBackend.AVAILABLE);
         host.tpmAvailable = true;
         r = new Receiver("s2");
         service.authenticate(new Token(), 77L, 0, r, "com.example.bank", prompt(STRONG));
         host.drain();
-        check(reader.requests.isEmpty() && r.calls.equals(List.of("error(2,1,0)")),
-                "TPM: an operationId prompt without a fresh token is refused");
-        // ...and approved with one: authenticate first, then the CryptoObject prompt.
-        r = new Receiver("s3");
-        start(r, new Token(), prompt(STRONG));
-        host.drain();
+        check(reader.requests.size() == 1 && r.calls.isEmpty(),
+                "TPM: an operationId prompt runs without a prior authentication");
         reader.complete(0, WindowsFingerprintBackend.VERIFIED);
-        host.drain();
-        check(r.calls.equals(List.of("succeeded(2)")), "TPM: the plain prompt succeeds first");
-        r = new Receiver("s4");
-        service.authenticate(new Token(), 77L, 0, r, "com.example.bank", prompt(STRONG));
-        host.drain();
-        check(reader.requests.size() == 2 && r.calls.isEmpty(),
-                "TPM: an operationId prompt with a fresh token runs");
-        reader.complete(1, WindowsFingerprintBackend.VERIFIED);
         host.drain();
         check(r.calls.equals(List.of("succeeded(2)")), "TPM: the key-bound prompt succeeds");
         check(service.getLastAuthenticationTime(0, STRONG) > 0,
-                "TPM: the key-bound prompt records a new token");
+                "TPM: the key-bound prompt records a token");
 
-        // The device credential, same rule: a fresh credential token opens the prompt.
+        // The device credential, same rule.
         fresh(true, true);
         host.tpmAvailable = true;
         r = new Receiver("c0");
         service.authenticate(new Token(), 99L, 0, r, "com.example.bank", prompt(CRED));
         host.drain();
-        check(backend.requests.isEmpty() && r.calls.equals(List.of("error(1,1,0)")),
-                "TPM: a credential operationId prompt without a token is refused");
-        r = new Receiver("c1");
-        start(r, new Token(), prompt(CRED));
-        host.drain();
+        check(backend.requests.size() == 1 && r.calls.isEmpty(),
+                "TPM: a credential operationId prompt runs without a prior authentication");
         backend.complete(0, WindowsHelloBackend.VERIFIED);
         host.drain();
-        check(r.calls.equals(List.of("succeeded(1)")), "TPM: the plain credential prompt succeeds");
+        check(r.calls.equals(List.of("succeeded(1)")), "TPM: the key-bound credential prompt succeeds");
         check(service.getLastAuthenticationTime(0, CRED) > 0,
                 "TPM: the credential confirmation is recorded");
-        r = new Receiver("c2");
-        service.authenticate(new Token(), 99L, 0, r, "com.example.bank", prompt(CRED));
-        host.drain();
-        check(backend.requests.size() == 2 && r.calls.isEmpty(),
-                "TPM: a credential operationId prompt with a fresh token runs");
-        backend.complete(1, WindowsHelloBackend.VERIFIED);
-        host.drain();
-        check(r.calls.equals(List.of("succeeded(1)")), "TPM: the key-bound credential prompt succeeds");
     }
 
     public static void main(String[] args) throws Exception {

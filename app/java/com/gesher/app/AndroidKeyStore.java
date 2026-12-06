@@ -62,8 +62,10 @@ import javax.security.auth.x500.X500Principal;
  * <p>This provider keeps the same API over software keys: KeyStore "AndroidKeyStore",
  * KeyGenerator AES and HmacSHA* and KeyPairGenerator RSA and EC, initialized with a
  * KeyGenParameterSpec (or the older KeyPairGeneratorSpec). Keys are plain
- * javax.crypto/java.security keys (SecretKeySpec, Conscrypt's RSA and EC keys), so the
- * Cipher, Signature and Mac of the other providers use them. Key pairs get a self-signed
+ * javax.crypto/java.security keys (SecretKeySpec, Conscrypt's RSA and EC keys) inside,
+ * handed to the app as {@link StoreKey}s: {@code AndroidKeyStoreOps} runs the Cipher,
+ * Signature and Mac of the other providers on them, as keystore operations a
+ * CryptoObject accepts. Key pairs get a self-signed
  * certificate from the spec's subject, serial and validity, as KeyMint gives them.
  *
  * <p>The keys of an app are in its data directory ({@value #FILE}). When the
@@ -78,9 +80,9 @@ import javax.security.auth.x500.X500Principal;
  * AndroidKeyStoreSpi, which enforces authentication at Cipher/Signature/Mac
  * init (operation time), not at release time. Checking it at release broke
  * real apps (Discount reads its saved password without a prior prompt, so
- * no fresh token exists). Authentication is enforced at CryptoObject time
- * by {@code AuthService.start}'s fresh-operation-token check; per-use
- * enforcement at the key's use needs phase 3 (KeyMint/keystore2).
+ * no fresh token exists). A CryptoObject prompt authenticates the user
+ * (AuthService, FingerprintService); enforcement at the key's use needs
+ * phase 3 (KeyMint/keystore2).
  * Purposes, StrongBox and attestation are still not enforced. Before the
  * app's Application exists, keys are kept in memory and written to the
  * file once it does.
@@ -114,14 +116,150 @@ public final class AndroidKeyStore extends Provider {
     static void configure(List<String> configured) {
         String className = AndroidKeyStore.class.getName();
         if (configured != null) {
+            if (!configured.contains(OPS)) configured.add(0, OPS);
             if (!configured.contains(className)) configured.add(className);
             return;
         }
-        int i = 1;
-        for (String name; (name = Security.getProperty("security.provider." + i)) != null; i++) {
-            if (name.trim().split("\\s+")[0].equals(className)) return;
+        List<String> names = new ArrayList<>();
+        for (int i = 1; ; i++) {
+            String name = Security.getProperty("security.provider." + i);
+            if (name == null) break;
+            if (!name.trim().isEmpty()) names.add(name);
         }
-        Security.setProperty("security.provider." + i, className);
+        boolean ops = false;
+        boolean store = false;
+        for (String name : names) {
+            String first = name.trim().split("\\s+")[0];
+            ops |= first.equals(OPS);
+            store |= first.equals(className);
+        }
+        if (ops && store) return;
+        if (!ops) names.add(0, OPS);
+        if (!store) names.add(className);
+        for (int i = 0; i < names.size(); i++) {
+            Security.setProperty("security.provider." + (i + 1), names.get(i));
+        }
+    }
+
+    /**
+     * The provider of the Cipher, Signature and Mac that work on this provider's keys
+     * (AndroidKeyStoreOps), first in the list as AOSP's AndroidKeyStoreBCWorkaround is.
+     */
+    private static final String OPS = "com.gesher.app.AndroidKeyStoreOps";
+
+    // --- the keys an app holds -------------------------------------------
+
+    /**
+     * A key this provider handed to the app. On a device a keystore key is an
+     * AndroidKeyStoreKey that only keystore2's own Cipher, Signature and Mac accept, and
+     * those are KeyStoreCryptoOperations: BiometricPrompt.CryptoObject and
+     * FingerprintManager.CryptoObject ask them for the operation handle
+     * (AndroidKeyStoreProvider.getKeyStoreOperationHandle) and throw
+     * IllegalArgumentException for any other Cipher, Signature or Mac. So the keys
+     * handed out are of these classes: AndroidKeyStoreOps takes them (and only them)
+     * and runs the other providers' Cipher, Signature and Mac on {@link #plain}. The
+     * keys still give their encoding, so a provider used by name works with them too.
+     */
+    interface StoreKey {
+        Key plain();
+    }
+
+    static final class StoreSecretKey extends SecretKeySpec implements StoreKey {
+        private static final long serialVersionUID = 1L;
+
+        StoreSecretKey(SecretKey key) {
+            super(key.getEncoded(), key.getAlgorithm());
+        }
+
+        @Override
+        public Key plain() {
+            return new SecretKeySpec(getEncoded(), getAlgorithm());
+        }
+    }
+
+    static class StorePrivateKey implements PrivateKey, StoreKey {
+        private static final long serialVersionUID = 1L;
+        final PrivateKey key;
+
+        StorePrivateKey(PrivateKey key) {
+            this.key = key;
+        }
+
+        @Override
+        public Key plain() {
+            return key;
+        }
+
+        @Override
+        public String getAlgorithm() {
+            return key.getAlgorithm();
+        }
+
+        @Override
+        public String getFormat() {
+            return key.getFormat();
+        }
+
+        @Override
+        public byte[] getEncoded() {
+            return key.getEncoded();
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            return o instanceof StorePrivateKey && key.equals(((StorePrivateKey) o).key);
+        }
+
+        @Override
+        public int hashCode() {
+            return key.hashCode();
+        }
+    }
+
+    static final class StoreRsaPrivateKey extends StorePrivateKey
+            implements java.security.interfaces.RSAKey {
+        private static final long serialVersionUID = 1L;
+
+        StoreRsaPrivateKey(PrivateKey key) {
+            super(key);
+        }
+
+        @Override
+        public BigInteger getModulus() {
+            return ((java.security.interfaces.RSAKey) key).getModulus();
+        }
+    }
+
+    static final class StoreEcPrivateKey extends StorePrivateKey
+            implements java.security.interfaces.ECKey {
+        private static final long serialVersionUID = 1L;
+
+        StoreEcPrivateKey(PrivateKey key) {
+            super(key);
+        }
+
+        @Override
+        public java.security.spec.ECParameterSpec getParams() {
+            return ((java.security.interfaces.ECKey) key).getParams();
+        }
+    }
+
+    /** The key as the app gets it: a {@link StoreKey}. */
+    static Key handOut(Key key) {
+        if (key == null || key instanceof StoreKey) return key;
+        if (key instanceof SecretKey) return new StoreSecretKey((SecretKey) key);
+        if (key instanceof java.security.interfaces.RSAKey) {
+            return new StoreRsaPrivateKey((PrivateKey) key);
+        }
+        if (key instanceof java.security.interfaces.ECKey) {
+            return new StoreEcPrivateKey((PrivateKey) key);
+        }
+        return key instanceof PrivateKey ? new StorePrivateKey((PrivateKey) key) : key;
+    }
+
+    /** The key the other providers work with (what the store keeps). */
+    static Key plain(Key key) {
+        return key instanceof StoreKey ? ((StoreKey) key).plain() : key;
     }
 
     // --- the keys --------------------------------------------------------
@@ -153,7 +291,7 @@ public final class AndroidKeyStore extends Provider {
         Entry(int kind, Key key, Certificate[] chain, Date created,
                 AuthRequirement requirement) {
             this.kind = kind;
-            this.key = key;
+            this.key = plain(key);
             this.chain = chain;
             this.created = created;
             this.authRequired = requirement != null;
@@ -662,7 +800,7 @@ public final class AndroidKeyStore extends Provider {
             // prompt, and AOSP enforces authentication at Cipher/Signature/Mac
             // init instead. The requirement stays recorded on the entry for
             // phase 3. Certificates are public and were never gated.
-            return e.key;
+            return handOut(e.key);
         }
 
         @Override
@@ -787,9 +925,9 @@ public final class AndroidKeyStore extends Provider {
             // CryptoObject time (AuthService.start) and, per use, in phase 3.
             switch (e.kind) {
                 case SECRET:
-                    return new KeyStore.SecretKeyEntry((SecretKey) e.key);
+                    return new KeyStore.SecretKeyEntry((SecretKey) handOut(e.key));
                 case PRIVATE:
-                    return new KeyStore.PrivateKeyEntry((PrivateKey) e.key, e.chain.clone());
+                    return new KeyStore.PrivateKeyEntry((PrivateKey) handOut(e.key), e.chain.clone());
                 default:
                     return new KeyStore.TrustedCertificateEntry(e.chain[0]);
             }
@@ -906,7 +1044,7 @@ public final class AndroidKeyStore extends Provider {
             } catch (KeyStoreException e) {
                 throw new java.security.ProviderException("Failed to store " + alias, e);
             }
-            return key;
+            return (SecretKey) handOut(key);
         }
     }
 
@@ -1042,7 +1180,7 @@ public final class AndroidKeyStore extends Provider {
                 Certificate cert = selfSigned(pair);
                 Store.put(alias, new Entry(PRIVATE, pair.getPrivate(), new Certificate[] {cert},
                         new Date(), requirement));
-                return pair;
+                return new KeyPair(pair.getPublic(), (PrivateKey) handOut(pair.getPrivate()));
             } catch (java.security.GeneralSecurityException | IOException e) {
                 throw new java.security.ProviderException("Failed to generate key pair " + alias, e);
             }

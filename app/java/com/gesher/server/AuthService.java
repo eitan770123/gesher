@@ -53,11 +53,8 @@ import java.util.List;
  * <p>Every confirmation records an auth token (who, when, what kind), and
  * {@link #getLastAuthenticationTime} answers it: that is the channel the keystore uses
  * to release a key that requires authentication (ADR 0099 phase 2). A key-bound request
- * ({@code operationId != 0}) is approved only with a fresh token: the app authenticated
- * first, then built the CryptoObject. Without one it ends with
- * {@code BIOMETRIC_ERROR_HW_UNAVAILABLE}, as before — the software keystore hands the
- * key out at {@code getKey}, so a prompt without a prior authentication could not bind
- * anything.
+ * ({@code operationId != 0}) runs like any other (amended 2026-12-07): apps build the
+ * CryptoObject and ask once, so requiring an earlier authentication refused them all.
  *
  * <p>Like BiometricService, one session at a time: a new prompt that can start cancels
  * the current one (BIOMETRIC_ERROR_CANCELED to its client), {@link #cancelAuthentication}
@@ -153,11 +150,6 @@ public final class AuthService extends IAuthService.Default {
             this.time = time;
         }
     }
-
-    /** How long an authentication stays fresh enough to open a key-bound prompt (below):
-     * the app authenticated, then built the CryptoObject. A minute bounds replay while
-     * leaving room to build the object; the prompt itself re-authenticates the user. */
-    static final long OPERATION_TOKEN_FRESH_MS = 60_000;
 
     private long mNextTokenId = 1;  // guarded by mLock
     /** The latest confirmation of each kind (null = never). Guarded by mLock. */
@@ -307,11 +299,16 @@ public final class AuthService extends IAuthService.Default {
         return last;
     }
 
-    /** Whether a fresh token exists for this request: it opens a key-bound prompt. */
-    private boolean hasFreshOperationToken(Session session) {
-        if (!mHost.isTpmAvailable()) return false;
-        long last = lastAuthenticationTime(session.userId, session.authenticators);
-        return last != 0 && now() - last <= OPERATION_TOKEN_FRESH_MS;
+    /**
+     * A match through FingerprintManager (FingerprintService): the same reader, so the same
+     * record of the last authentication as a prompt's match.
+     */
+    void noteFingerprintVerified(int userId, String packageName) {
+        synchronized (mLock) {
+            mLockoutUntil = 0;
+            mLastFingerprintToken = new AuthToken(mNextTokenId++, userId, packageName,
+                    fingerprintStrength(), now());
+        }
     }
 
     @Override
@@ -471,17 +468,9 @@ public final class AuthService extends IAuthService.Default {
             error(session, status[0], toBiometricConstant(status[1]));
             return;
         }
-        if (session.operationId != 0 && !hasFreshOperationToken(session)) {
-            // A key-bound request is approved only with a fresh token (ADR 0099 phase 2):
-            // the app authenticated first, then built the CryptoObject. Without one the
-            // software keystore would already have handed the key out at getKey, so the
-            // prompt could bind nothing; without a TPM no key is hardware-bound at all.
-            // The current prompt, if any, keeps running, as for a pre-authentication failure.
-            SystemServer.log("auth: start refused: key-bound prompt without a fresh token"
-                    + " (operationId=" + session.operationId + ")");
-            error(session, status[0], BiometricConstants.BIOMETRIC_ERROR_HW_UNAVAILABLE);
-            return;
-        }
+        // A key-bound request (a CryptoObject) runs like any other (ADR 0099, amended
+        // 2026-12-07): apps build the Cipher and ask once, with no earlier prompt to have
+        // left a token, so requiring one refused every such request (banking apps).
         Session previous;
         synchronized (mLock) {
             previous = mSession;
@@ -668,15 +657,10 @@ public final class AuthService extends IAuthService.Default {
     }
 
     /**
-     * Why a credential confirmation cannot be offered, or BIOMETRIC_SUCCESS. A request bound
-     * to a keystore operation needs a fresh token (ADR 0099 phase 2): without one the key
-     * would already have left the software keystore at getKey, so the confirmation could
-     * bind nothing.
+     * Why a credential confirmation cannot be offered, or BIOMETRIC_SUCCESS.
      */
     private int unavailable(Session session) {
-        if ((session.operationId != 0 && !hasFreshOperationToken(session)) || mBackend == null) {
-            return BiometricConstants.BIOMETRIC_ERROR_HW_UNAVAILABLE;
-        }
+        if (mBackend == null) return BiometricConstants.BIOMETRIC_ERROR_HW_UNAVAILABLE;
         switch (mBackend.availability()) {
             case WindowsHelloBackend.AVAILABLE:
                 return BiometricConstants.BIOMETRIC_SUCCESS;

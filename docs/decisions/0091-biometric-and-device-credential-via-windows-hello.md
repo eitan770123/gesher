@@ -328,3 +328,8 @@ authoring environment):
 - Verified only by host tests compiling the unchanged service against stand-ins; the
   StubGen stub, ART dispatch, real binder death and any Windows behavior need a Windows
   build.
+
+## Amendment 2026-12-07
+
+`FingerprintManager` is served (the `fingerprint` service) and a prompt with a
+`CryptoObject` runs like any other: see ADR 0099's amendment of the same date.

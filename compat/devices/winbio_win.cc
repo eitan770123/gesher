@@ -581,7 +581,24 @@ INT_PTR CALLBACK PromptProc(HWND dialog, UINT message, WPARAM wparam, LPARAM lpa
           return TRUE;
         case kTimerOwner:
           // The app's window is gone (the app ended): end the prompt.
-          if (!IsWindow(v->owner)) RequestClose(v, kCanceled);
+          if (!IsWindow(v->owner)) {
+            RequestClose(v, kCanceled);
+            return TRUE;
+          }
+          // The app showed another window after the prompt (its own fingerprint
+          // dialog, with FingerprintManager): it came up over the prompt and took
+          // the foreground, and the reader gives samples to the focused process
+          // only. Put the prompt back over the app's windows.
+          if (v->requested.load() < 0) {
+            HWND front = GetForegroundWindow();
+            DWORD front_pid = 0, owner_pid = 0;
+            if (front != nullptr && front != dialog &&
+                GetWindowThreadProcessId(front, &front_pid) != 0 &&
+                GetWindowThreadProcessId(v->owner, &owner_pid) != 0 && front_pid == owner_pid) {
+              SetWindowPos(dialog, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+              SetForegroundWindow(dialog);
+            }
+          }
           return TRUE;
       }
       break;

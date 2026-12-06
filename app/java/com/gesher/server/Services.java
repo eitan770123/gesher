@@ -372,10 +372,19 @@ public final class Services {
         // natives). A credential is confirmed by Windows Hello (the same backend trust and
         // the window manager read, so the three cannot disagree); while it reports no
         // credential, no prompt reaches it.
+        AuthServiceHost authHost = new AuthServiceHost(am, atm, pm, trust.asInterface());
+        WindowsFingerprint fingerprintReader = WindowsFingerprint.create();
+        AuthService auth = new AuthService(authHost, hello, fingerprintReader);
         services.put(Context.AUTH_SERVICE, StandIn.of(
-                android.hardware.biometrics.IAuthService.class,
-                new AuthService(new AuthServiceHost(am, atm, pm, trust.asInterface()),
-                        hello, WindowsFingerprint.create())).asBinder());
+                android.hardware.biometrics.IAuthService.class, auth).asBinder());
+        // fingerprint: FingerprintManager, which androidx's FingerprintManagerCompat and
+        // older apps still call (ADR 0091 decision 2, amended): the same reader and the
+        // same system prompt as a BiometricPrompt's. Without it such an app waits on its
+        // own "touch the sensor" dialog forever (Bank Discount).
+        services.put(Context.FINGERPRINT_SERVICE, StandIn.of(
+                android.hardware.fingerprint.IFingerprintService.class,
+                new FingerprintService(authHost, fingerprintReader,
+                        auth::noteFingerprintVerified)).asBinder());
         services.put(Context.SHORTCUT_SERVICE, StandIn.of(
                 android.content.pm.IShortcutService.class,
                 new DeviceServices.ShortcutService(pm, am.callers())).asBinder());

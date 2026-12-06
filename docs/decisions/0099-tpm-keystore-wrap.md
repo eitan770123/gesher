@@ -329,3 +329,41 @@ toolchain's header version.
 - `docs/system-features.md`: the hardware-keystore row now says the keys
   at rest are TPM-wrapped when a TPM is present; a TPM-backed KeyMint
   would still be needed for attestation.
+
+## Amendment 2026-12-07: CryptoObject prompts run, keystore operations exist
+
+The fresh-operation-token rule above (decision 3, and "The login CryptoObject
+flow is still gated") is withdrawn. It could never be met by a real app, for
+two reasons found with Bank Discount's fingerprint login:
+
+- `CryptoObject.getOpId()` calls
+  `AndroidKeyStoreProvider.getKeyStoreOperationHandle`, which throws
+  `IllegalArgumentException` unless the Cipher, Signature or Mac's current SPI
+  is a `KeyStoreCryptoOperation`. Gesher's keys were plain keys used by
+  Conscrypt's SPIs, so every `authenticate(crypto, ...)` threw inside the app
+  before any service was called.
+- An app that logs in with a CryptoObject does not show a plain prompt first,
+  so no fresh token existed and the request was refused.
+
+Now:
+
+- `AndroidKeyStore` hands its keys to the app as `StoreKey`s (a
+  `SecretKeySpec` subclass, and private-key wrappers that are `RSAKey` or
+  `ECKey` like AOSP's), and keeps the plain keys in the store.
+- `AndroidKeyStoreOps` is a second provider, first in the list and named
+  "AndroidKeyStoreBCWorkaround" as AOSP's. It has a Cipher, Signature and Mac
+  service for whatever another provider has, supporting `StoreKey`s only, so
+  JCA's delayed provider selection picks it for the store's keys and skips it
+  for every other key. Its SPIs run the other providers' implementation on the
+  plain key and are `KeyStoreCryptoOperation`s with a random non-zero handle
+  per init.
+- `AuthService.start` prompts for an `operationId` request like any other; the
+  match is recorded as a token as before.
+- The `fingerprint` service (`FingerprintService`, `IFingerprintService`)
+  serves `FingerprintManager`: hardware and enrollment queries, and
+  `authenticate`/`cancelAuthentication` through the same WinBio prompt. The app
+  shows its own dialog with this API, so the prompt waits 400 ms for it and
+  goes over it, and the prompt returns over the app's windows if one of them
+  takes the foreground.
+
+Use-time enforcement (a key usable only with an auth token) is still phase 3.

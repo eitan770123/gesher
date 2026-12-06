@@ -118,6 +118,9 @@ final class AuthServiceHost implements AuthService.Host {
             case "fingerprint_or_screen_lock_dialog_default_subtitle":
                 return res.getString(com.android.internal.R.string
                         .fingerprint_or_screen_lock_dialog_default_subtitle);
+            // The legacy FingerprintManager prompt's button (FingerprintService).
+            case "cancel":
+                return res.getString(com.android.internal.R.string.cancel);
             default:
                 throw new IllegalArgumentException("auth string " + name);
         }
