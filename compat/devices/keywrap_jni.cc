@@ -34,12 +34,28 @@ void SetInt(JNIEnv* env, jintArray array, int index, jint value) {
 }
 
 // The wrapping key's name for a package, or false when the package is empty.
+//
+// The package name is copied by its length and terminated here: the chars
+// GetStringChars returns are not NUL-terminated, and keywrap::KeyName reads
+// up to the terminator. Reading past the string turned whatever followed it
+// in memory into trailing '-' characters, so the same package got different
+// key names from one call to the next ("...-discount" and "...-discount--"),
+// and a master key wrapped with one TPM key was unwrapped with another
+// (TPM_20_E_VALUE, 0x80280084) or with none (NTE_BAD_KEYSET).
 bool KeyName(JNIEnv* env, jstring packageName, wchar_t* out, size_t outChars) {
-  const jchar* chars = packageName != nullptr ? env->GetStringChars(packageName, nullptr) : nullptr;
-  bool ok = chars != nullptr &&
-            keywrap::KeyName(reinterpret_cast<const wchar_t*>(chars), out, outChars);
-  if (chars != nullptr) env->ReleaseStringChars(packageName, chars);
-  return ok;
+  if (packageName == nullptr) return false;
+  constexpr jsize kMaxPackageChars = 128;
+  jsize length = env->GetStringLength(packageName);
+  if (length <= 0 || length >= kMaxPackageChars) return false;
+  static_assert(sizeof(wchar_t) == sizeof(jchar), "Windows wchar_t is UTF-16");
+  wchar_t package[kMaxPackageChars];
+  env->GetStringRegion(packageName, 0, length, reinterpret_cast<jchar*>(package));
+  if (env->ExceptionCheck()) {
+    env->ExceptionClear();
+    return false;
+  }
+  package[length] = L'\0';
+  return keywrap::KeyName(package, out, outChars);
 }
 
 jint WindowsKeyWrap_status(JNIEnv* env, jclass, jintArray hrOut) {
