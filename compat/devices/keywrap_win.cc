@@ -119,6 +119,8 @@ constexpr HRESULT kBadKeyset = NTE_BAD_KEYSET;
 #endif
 // ERROR_CANCELLED as an HRESULT.
 constexpr HRESULT kCancelledHr = static_cast<HRESULT>(0x800704C7);
+// NTE_NOT_SUPPORTED: the provider does not implement the requested property.
+constexpr HRESULT kNotSupported = static_cast<HRESULT>(0x80090029);
 
 constexpr wchar_t kProvider[] = L"Microsoft Platform Crypto Provider";
 constexpr wchar_t kKeyPrefix[] = L"Gesher-KeyWrap-";
@@ -188,6 +190,11 @@ bool SetDword(const Api* api, NCRYPT_KEY_HANDLE key, LPCWSTR property, DWORD val
 // The UI policy the key carries: Windows asks for Hello on every use.
 // Set after finalizing, so creating the key shows no prompt; read back,
 // because a policy that did not stick would silently drop the Hello binding.
+// Best-effort: the Platform Crypto Provider does not support UI Policy
+// (NCryptSetProperty returns NTE_NOT_SUPPORTED on TPM keys), so that result
+// means "no Windows consent window" and the key is still usable. The Hello
+// binding is still enforced by AuthGate, which requires a fresh fingerprint
+// or credential token before the keystore releases any key.
 bool SetUiPolicy(const Api* api, NCRYPT_KEY_HANDLE key, HRESULT* hr) {
   UiPolicy policy = {};
   policy.dwVersion = 1;
@@ -199,6 +206,13 @@ bool SetUiPolicy(const Api* api, NCRYPT_KEY_HANDLE key, HRESULT* hr) {
       L"each time the key is used.";
   SECURITY_STATUS status = api->SetProperty(
       key, L"UI Policy", reinterpret_cast<PBYTE>(&policy), static_cast<DWORD>(sizeof(policy)), 0);
+  if (status == static_cast<SECURITY_STATUS>(kNotSupported)) {
+    fprintf(stderr,
+            "gesher keywrap: UI Policy is not supported by this provider; "
+            "continuing without a Windows consent window (AuthGate still "
+            "requires fresh authentication)\n");
+    return true;
+  }
   if (status != ERROR_SUCCESS) {
     Log("NCryptSetProperty(UI Policy)", status);
     *hr = status;
