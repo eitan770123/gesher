@@ -97,12 +97,29 @@ int PollTakingSignals(pollfd* fds, nfds_t n, int timeout) {
 
 // Before a receive or accept that may block: waits until `fd` is readable, taking
 // signals meanwhile. False (errno EAGAIN) when the socket's SO_RCVTIMEO ran out. A
-// non-blocking descriptor or call does not wait.
-bool AwaitReadable(int fd, int flags) {
-  if ((flags & MSG_DONTWAIT) != 0) return true;
+// non-blocking descriptor or call does not wait, and neither does a call that would
+// not wait for ordinary data: urgent data and the error queue are not POLLIN, and a
+// stream socket with no peer fails at once (ENOTCONN) instead of ever becoming
+// readable.
+bool AwaitReadable(int fd, int flags, bool accepting = false) {
+  if ((flags & (MSG_DONTWAIT | MSG_OOB | MSG_ERRQUEUE)) != 0) return true;
   const int saved_errno = errno;
   const int fd_flags = fcntl(fd, F_GETFL, 0);
   if (fd_flags < 0 || (fd_flags & O_NONBLOCK) != 0) return errno = saved_errno, true;
+  pollfd p{fd, POLLIN, 0};
+  DeliverPendingSignals();
+  if (poll(&p, 1, 0) != 0) return errno = saved_errno, true;  // ready, or an error the call reports
+  if (!accepting) {
+    int type = 0;
+    socklen_t type_len = sizeof(type);
+    sockaddr_storage peer{};
+    socklen_t peer_len = sizeof(peer);
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &type_len) != 0 ||
+        (type == SOCK_STREAM &&
+         getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &peer_len) != 0)) {
+      return errno = saved_errno, true;  // the call itself says what is wrong
+    }
+  }
   int timeout = -1;
   timeval tv{};
   socklen_t len = sizeof(tv);
@@ -111,7 +128,6 @@ bool AwaitReadable(int fd, int flags) {
     const int64_t ms = static_cast<int64_t>(tv.tv_sec) * 1000 + (tv.tv_usec + 999) / 1000;
     timeout = ms > 0x7fffffff ? 0x7fffffff : static_cast<int>(ms);
   }
-  pollfd p{fd, POLLIN, 0};
   const int rc = PollTakingSignals(&p, 1, timeout);
   if (rc == 0) return errno = kEAGAIN, false;
   return errno = saved_errno, true;  // readable, or an error the call itself reports
@@ -128,11 +144,11 @@ int BIONIC_SYSV Bind(int fd, const sockaddr* a, uint32_t n) { return bind(fd, a,
 int BIONIC_SYSV Connect(int fd, const sockaddr* a, uint32_t n) { return connect(fd, a, n); }
 int BIONIC_SYSV Listen(int fd, int backlog) { return listen(fd, backlog); }
 int BIONIC_SYSV Accept(int fd, sockaddr* a, uint32_t* n) {
-  if (!AwaitReadable(fd, 0)) return -1;
+  if (!AwaitReadable(fd, 0, true)) return -1;
   return accept(fd, a, n);
 }
 int BIONIC_SYSV Accept4(int fd, sockaddr* a, uint32_t* n, int flags) {
-  if (!AwaitReadable(fd, 0)) return -1;
+  if (!AwaitReadable(fd, 0, true)) return -1;
   return accept4(fd, a, n, flags);
 }
 int BIONIC_SYSV Getsockname(int fd, sockaddr* a, uint32_t* n) { return getsockname(fd, a, n); }

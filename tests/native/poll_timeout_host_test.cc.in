@@ -63,6 +63,12 @@ namespace {
 using PollClock = wait_transport::Clock;
 @TIMEVAL@
 #define poll wait_transport::poll
+// The shim's Poll waits in short slices so signals reach a waiting thread; that is
+// outside these timeout-conversion contracts, which count one host wait per call.
+int PollTakingSignals(pollfd* fds, nfds_t count, int milliseconds) {
+  DeliverPendingSignals();
+  return poll(fds, count, milliseconds);
+}
 @WAIT_IMPLEMENTATION@
 #undef poll
 }
