@@ -722,7 +722,12 @@ public final class TaskStackContractTest {
                 "Task reuse consumed MULTIPLE_TASK or retired the original task");
     }
 
-    /** A NEW_TASK result request is canceled; its new/reused destination owns no result route. */
+    /**
+     * A result request with the caller's own NEW_TASK is canceled, and its destination owns
+     * no result route. A singleTask destination without that flag stays in the caller's task
+     * and keeps the route (ActivityStarter: resolveReusableTask and computeTargetTask skip
+     * the task search when resultTo is set).
+     */
     private static void ordinaryNewTaskResult() throws Exception {
         for (boolean manifest : new boolean[]{false, true}) {
             Harness h = new Harness();
@@ -732,8 +737,16 @@ public final class TaskStackContractTest {
             if (!manifest) target.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             h.asApp(() -> check(h.api.startActivity(h.thread, PKG, null, target, null,
                     (IBinder)get(source, "token"), "result-owner", 73, 0, null, null) >= 0,
-                    "NEW_TASK for-result start rejected"));
+                    "For-result start rejected"));
             Object destination = h.record(manifest ? "Single" : "Other");
+            if (manifest) {
+                check(get(destination, "resultTo") == source
+                        && get(destination, "taskId").equals(get(source, "taskId")),
+                        "A singleTask for-result target left its caller's task or lost its result route");
+                check(h.thread.items(ActivityResultItem.class, source) == 0,
+                        "A singleTask for-result start was canceled");
+                continue;
+            }
             check(get(destination, "resultTo") == null,
                     "NEW_TASK target retained a result route across tasks");
             ActivityResultItem item = h.thread.last(ActivityResultItem.class, source);
