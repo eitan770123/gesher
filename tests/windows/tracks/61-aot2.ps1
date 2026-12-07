@@ -163,14 +163,21 @@ if ($beforeOk) {
     Write-Host ("INFO  aot2: startup, lifecycle.apk to Activity.onCreate (median of 5): interpreter {0} ms with the profile image, {1} ms with the speed image; JIT {2} / {3} ms (to exit: {4} / {5}, {6} / {7} ms)" -f
       $md['interpreter-profile'], $md['interpreter-speed'], $md['jit-profile'], $md['jit-speed'],
       $md['interpreter-profile-total'], $md['interpreter-speed-total'], $md['jit-profile-total'], $md['jit-speed-total'])
-    # No worse: within 10% (and 30 ms) of the speed image, for timer noise.
+    # No worse: within 10% (and 30 ms) of the speed image, for timer noise. The
+    # comparison is of each image's fastest run: a shared runner's interference only
+    # ever adds time (samples of one configuration ranged 578-902 ms in one job), and
+    # a median of five fell on either side of it by chance.
+    $best = @{}
+    foreach ($k in $t.Keys) { $best[$k] = [int](($t[$k] | Measure-Object -Minimum).Minimum) }
+    Write-Host ("INFO  aot2: startup, fastest of 5: interpreter {0} ms with the profile image, {1} ms with the speed image; JIT {2} / {3} ms" -f
+      $best['interpreter-profile'], $best['interpreter-speed'], $best['jit-profile'], $best['jit-speed'])
     $worse = @()
     foreach ($m in $modes.Keys) {
-      if ($md["$m-profile"] -gt [math]::Max($md["$m-speed"] * 1.10, $md["$m-speed"] + 30)) { $worse += $m }
+      if ($best["$m-profile"] -gt [math]::Max($best["$m-speed"] * 1.10, $best["$m-speed"] + 30)) { $worse += $m }
     }
     if (-not $worse) {
       Write-Host ("PASS  aot2: startup with the profile image no worse than with the speed image (interpreter {0} vs {1} ms, JIT {2} vs {3} ms)" -f
-        $md['interpreter-profile'], $md['interpreter-speed'], $md['jit-profile'], $md['jit-speed'])
+        $best['interpreter-profile'], $best['interpreter-speed'], $best['jit-profile'], $best['jit-speed'])
     } else {
       Write-Host "FAIL  aot2: startup with the profile image is worse ($($worse -join ', '))"
       $failed++
