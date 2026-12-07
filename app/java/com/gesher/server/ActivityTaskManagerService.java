@@ -5411,6 +5411,21 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
         if (launchNow) realStartActivity(r);
     }
 
+    /**
+     * The activity as its process gets it: always hardware accelerated. An activity that
+     * declares {@code android:hardwareAccelerated="false"} (every Unity game's does) draws
+     * its views in software on a device, where the compositor still shows its SurfaceView's
+     * layer. Gesher has no compositor: a SurfaceView's frames are drawn by hwui into the
+     * window (ADR 0056), which a software canvas cannot do, so the game stayed black
+     * (CubeStation). The app's own views look the same either way.
+     */
+    private static ActivityInfo hardwareAccelerated(ActivityInfo info) {
+        if ((info.flags & ActivityInfo.FLAG_HARDWARE_ACCELERATED) != 0) return info;
+        ActivityInfo copy = new ActivityInfo(info);
+        copy.flags |= ActivityInfo.FLAG_HARDWARE_ACCELERATED;
+        return copy;
+    }
+
     /** ActivityTaskSupervisor.realStartActivityLocked: create in the required visible state. */
     private void realStartActivity(ActivityRecord r) {
         if (activityCodeCurrent(r) && !r.targetCode.componentEnabled(r.info.name, ApkPackage.ComponentKind.ACTIVITY)) {
@@ -5471,7 +5486,7 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
             t.addTransactionItem(new GesherActivityWindowModeItem(r.token, windowGrant));
         }
         t.addTransactionItem(new LaunchActivityItem(r.token, r.intent,
-                System.identityHashCode(r), r.info, config, override,
+                System.identityHashCode(r), hardwareAccelerated(r.info), config, override,
                 Context.DEVICE_ID_DEFAULT, r.launchedFromPackage, null /* voiceInteractor */,
                 ActivityManager.PROCESS_STATE_TOP, state /* state */, persistentState /* persistentState */,
                 results /* pendingResults */, newIntents,
