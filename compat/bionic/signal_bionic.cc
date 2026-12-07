@@ -23,7 +23,9 @@
 //    if the handlers have SA_RESTART, else, and always for a timed wait as
 //    the kernel's -ERESTART_RESTARTBLOCK, it fails with EINTR) and the shim's
 //    pthread waits (mutex, condition variable, join, once: a spurious wake
-//    after the handler). It cannot
+//    after the handler). A thread waiting in recv, recvfrom, recvmsg, accept,
+//    poll, select or epoll_wait takes it within a few milliseconds (the wait
+//    is a row of short waits, socket_bionic.cc). It cannot
 //    interrupt x86-64 code or other blocking calls, which take it at their
 //    next delivery point. A handler of translated code leaves the
 //    interrupted code's FPCR/FPSR as they were, as sigreturn does.

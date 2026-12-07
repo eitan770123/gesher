@@ -64,6 +64,59 @@ static_assert(sizeof(sockaddr_in6) == 28 && offsetof(sockaddr_in6, sin6_addr) ==
 static_assert(offsetof(sockaddr_in6, sin6_scope_id) == 24);
 static_assert(AF_INET == 2 && AF_INET6 == 10 && AF_PACKET == 17);
 
+// A signal sent to a thread that is blocked in a socket call (pthread_kill, tgkill)
+// interrupts it on Linux: the handler runs and, with SA_RESTART, the call goes on.
+// A thread blocked in the host's recv or poll cannot be reached (signal_bionic.cc),
+// and a runtime that stops its threads with signals then waits for it for as long as
+// the peer stays silent: il2cpp's collector (Boehm, SIG_SUSPEND to every thread and a
+// wait for each acknowledgement) froze a Unity game while one of its threads waited
+// for a datagram (CubeStation). So a blocking wait here is a row of short waits with
+// a delivery point before each.
+constexpr int kSignalSliceMs = 10;
+
+// poll(2), taking signals sent to this thread while it waits.
+int PollTakingSignals(pollfd* fds, nfds_t n, int timeout) {
+  if (timeout == 0) {
+    DeliverPendingSignals();
+    return poll(fds, n, 0);
+  }
+  const auto start = std::chrono::steady_clock::now();
+  for (;;) {
+    DeliverPendingSignals();
+    int slice = kSignalSliceMs;
+    if (timeout > 0) {
+      const int64_t elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now() - start).count();
+      if (elapsed >= timeout) return poll(fds, n, 0);
+      if (timeout - elapsed < slice) slice = static_cast<int>(timeout - elapsed);
+    }
+    int rc = poll(fds, n, slice);
+    if (rc != 0) return rc;
+  }
+}
+
+// Before a receive or accept that may block: waits until `fd` is readable, taking
+// signals meanwhile. False (errno EAGAIN) when the socket's SO_RCVTIMEO ran out. A
+// non-blocking descriptor or call does not wait.
+bool AwaitReadable(int fd, int flags) {
+  if ((flags & MSG_DONTWAIT) != 0) return true;
+  const int saved_errno = errno;
+  const int fd_flags = fcntl(fd, F_GETFL, 0);
+  if (fd_flags < 0 || (fd_flags & O_NONBLOCK) != 0) return errno = saved_errno, true;
+  int timeout = -1;
+  timeval tv{};
+  socklen_t len = sizeof(tv);
+  if (getsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, &len) == 0 &&
+      (tv.tv_sec != 0 || tv.tv_usec != 0)) {
+    const int64_t ms = static_cast<int64_t>(tv.tv_sec) * 1000 + (tv.tv_usec + 999) / 1000;
+    timeout = ms > 0x7fffffff ? 0x7fffffff : static_cast<int>(ms);
+  }
+  pollfd p{fd, POLLIN, 0};
+  const int rc = PollTakingSignals(&p, 1, timeout);
+  if (rc == 0) return errno = kEAGAIN, false;
+  return errno = saved_errno, true;  // readable, or an error the call itself reports
+}
+
 int BIONIC_SYSV Getifaddrs(ifaddrs** list) { return getifaddrs(list); }
 void BIONIC_SYSV Freeifaddrs(ifaddrs* list) { freeifaddrs(list); }
 
@@ -74,8 +127,12 @@ int BIONIC_SYSV Socketpair(int domain, int type, int protocol, int* fds) {
 int BIONIC_SYSV Bind(int fd, const sockaddr* a, uint32_t n) { return bind(fd, a, n); }
 int BIONIC_SYSV Connect(int fd, const sockaddr* a, uint32_t n) { return connect(fd, a, n); }
 int BIONIC_SYSV Listen(int fd, int backlog) { return listen(fd, backlog); }
-int BIONIC_SYSV Accept(int fd, sockaddr* a, uint32_t* n) { return accept(fd, a, n); }
+int BIONIC_SYSV Accept(int fd, sockaddr* a, uint32_t* n) {
+  if (!AwaitReadable(fd, 0)) return -1;
+  return accept(fd, a, n);
+}
 int BIONIC_SYSV Accept4(int fd, sockaddr* a, uint32_t* n, int flags) {
+  if (!AwaitReadable(fd, 0)) return -1;
   return accept4(fd, a, n, flags);
 }
 int BIONIC_SYSV Getsockname(int fd, sockaddr* a, uint32_t* n) { return getsockname(fd, a, n); }
@@ -142,14 +199,22 @@ int64_t BIONIC_SYSV RecvfromChk(int fd, void* buf, size_t n, size_t buf_size, in
     std::fprintf(stderr, "gesher bionic: FORTIFY: recvfrom: prevented buffer overflow%c", 10);
     std::abort();
   }
+  if (!AwaitReadable(fd, flags)) return -1;
   return recvfrom(fd, buf, n, flags, a, an);
 }
 int64_t BIONIC_SYSV Sendmsg(int fd, const msghdr* m, int flags) { return sendmsg(fd, m, flags); }
-int64_t BIONIC_SYSV Recv(int fd, void* buf, size_t n, int flags) { return recv(fd, buf, n, flags); }
+int64_t BIONIC_SYSV Recv(int fd, void* buf, size_t n, int flags) {
+  if (!AwaitReadable(fd, flags)) return -1;
+  return recv(fd, buf, n, flags);
+}
 int64_t BIONIC_SYSV Recvfrom(int fd, void* buf, size_t n, int flags, sockaddr* a, uint32_t* an) {
+  if (!AwaitReadable(fd, flags)) return -1;
   return recvfrom(fd, buf, n, flags, a, an);
 }
-int64_t BIONIC_SYSV Recvmsg(int fd, msghdr* m, int flags) { return recvmsg(fd, m, flags); }
+int64_t BIONIC_SYSV Recvmsg(int fd, msghdr* m, int flags) {
+  if (!AwaitReadable(fd, flags)) return -1;
+  return recvmsg(fd, m, flags);
+}
 cmsghdr* BIONIC_SYSV CmsgNxthdr(msghdr* m, cmsghdr* c) { return __cmsg_nxthdr(m, c); }
 
 int BIONIC_SYSV Sendmmsg(int fd, mmsghdr* messages, unsigned count, int flags) {
@@ -475,8 +540,7 @@ const in6_addr g_in6addr_loopback = IN6ADDR_LOOPBACK_INIT;
 using PollClock = std::chrono::steady_clock;
 
 int BIONIC_SYSV Poll(pollfd* fds, uint64_t n, int timeout) {
-  DeliverPendingSignals();
-  return poll(fds, static_cast<nfds_t>(n), timeout);
+  return PollTakingSignals(fds, static_cast<nfds_t>(n), timeout);
 }
 
 bool ValidPollTimeout(const LinuxTimespec* ts) {
@@ -629,8 +693,24 @@ int BIONIC_SYSV EpollCreate(int size) { return epoll_create(size); }
 int BIONIC_SYSV EpollCreate1(int flags) { return epoll_create1(flags); }
 int BIONIC_SYSV EpollCtl(int ep, int op, int fd, epoll_event* ev) { return epoll_ctl(ep, op, fd, ev); }
 int BIONIC_SYSV EpollWait(int ep, epoll_event* ev, int max, int timeout) {
-  DeliverPendingSignals();
-  return epoll_wait(ep, ev, max, timeout);
+  // As PollTakingSignals: signals sent to this thread are taken while it waits.
+  if (timeout == 0) {
+    DeliverPendingSignals();
+    return epoll_wait(ep, ev, max, 0);
+  }
+  const auto start = std::chrono::steady_clock::now();
+  for (;;) {
+    DeliverPendingSignals();
+    int slice = kSignalSliceMs;
+    if (timeout > 0) {
+      const int64_t elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now() - start).count();
+      if (elapsed >= timeout) return epoll_wait(ep, ev, max, 0);
+      if (timeout - elapsed < slice) slice = static_cast<int>(timeout - elapsed);
+    }
+    int rc = epoll_wait(ep, ev, max, slice);
+    if (rc != 0) return rc;
+  }
 }
 int BIONIC_SYSV EpollPwait(int ep, epoll_event* ev, int max, int timeout, const void*) {
   return EpollWait(ep, ev, max, timeout);
