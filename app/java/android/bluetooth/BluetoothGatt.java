@@ -269,6 +269,7 @@ public final class BluetoothGatt implements BluetoothProfile {
                 }
                 case WindowsBluetooth.EVENT_CONNECTION:
                     if (meta[2] == 0) {
+                        Log.i(TAG, "connection to " + mDevice + " lost");
                         lost(generation, REMOTE_USER_TERMINATED);
                         return;
                     }
@@ -326,6 +327,7 @@ public final class BluetoothGatt implements BluetoothProfile {
 
     public void disconnect() {
         BluetoothHost.enforceConnect(mContext);
+        Log.i(TAG, "disconnect " + mDevice + " (by the app)");
         long handle;
         boolean wasUp;
         int generation;
@@ -393,13 +395,18 @@ public final class BluetoothGatt implements BluetoothProfile {
         BluetoothHost.enforceConnect(mContext);
         int[] generation = new int[1];
         long handle = connected(generation);
-        if (handle == 0) return false;
+        if (handle == 0) {
+            Log.i(TAG, "discoverServices " + mDevice + ": not connected");
+            return false;
+        }
         return submit(() -> {
             int[] status = new int[1];
             String[] lines = WindowsBluetooth.nativeGattDiscover(handle, status);
             if (!current(generation[0])) return;
             if (status[0] == GATT_SUCCESS) build(lines, generation[0]);
             final int result = status[0];
+            Log.i(TAG, "discoverServices " + mDevice + ": status " + result + ", "
+                    + (lines != null ? lines.length : 0) + " attribute(s)");
             post(generation[0], () -> mCallback.onServicesDiscovered(this, result));
         });
     }
@@ -536,6 +543,8 @@ public final class BluetoothGatt implements BluetoothProfile {
             if (!current(generation[0])) return;
             final byte[] result = value != null ? value : new byte[0];
             final int s = status[0];
+            Log.i(TAG, "read " + characteristic.getUuid() + ": status " + s + ", " + result.length
+                    + " byte(s)");
             post(generation[0], () -> {
                 release(generation[0]);
                 if (s == GATT_SUCCESS) characteristic.setValue(result);
@@ -602,6 +611,10 @@ public final class BluetoothGatt implements BluetoothProfile {
         boolean queued = submit(() -> {
             int status = WindowsBluetooth.nativeGattWrite(handle,
                     WindowsBluetooth.ATTRIBUTE_CHARACTERISTIC, id, copy, withResponse);
+            if (status != GATT_SUCCESS) {
+                Log.i(TAG, "write " + characteristic.getUuid() + " (" + copy.length + " byte(s), "
+                        + (withResponse ? "with" : "no") + " response): status " + status);
+            }
             if (!current(generation[0])) return;
             post(generation[0], () -> {
                 release(generation[0]);
@@ -682,6 +695,8 @@ public final class BluetoothGatt implements BluetoothProfile {
                 status = WindowsBluetooth.nativeGattWrite(handle, WindowsBluetooth.ATTRIBUTE_DESCRIPTOR,
                         id, copy, true);
             }
+            Log.i(TAG, "write descriptor " + descriptor.getUuid() + " of "
+                    + (owner != null ? owner.getUuid() : null) + ": status " + status);
             if (!current(generation[0])) return;
             final int s = status;
             post(generation[0], () -> {
@@ -707,7 +722,11 @@ public final class BluetoothGatt implements BluetoothProfile {
             if (mState != STATE_CONNECTED || mClosed || characteristic == null
                     || characteristic.getService() == null) return false;
             int id = characteristic.getInstanceId();
-            if (mCharacteristics.get(id) != characteristic) return false;
+            if (mCharacteristics.get(id) != characteristic) {
+                Log.i(TAG, "setCharacteristicNotification " + characteristic.getUuid()
+                        + ": not a characteristic of the last discovery");
+                return false;
+            }
             if (enable) mNotifications.add(id); else mNotifications.remove(id);
             return true;
         }
@@ -766,6 +785,7 @@ public final class BluetoothGatt implements BluetoothProfile {
         if (handle == 0) return false;
         return submit(() -> {
             int now = WindowsBluetooth.nativeGattMtu(handle);
+            Log.i(TAG, "requestMtu(" + mtu + ") " + mDevice + ": the link has " + now);
             if (!current(generation[0])) return;
             synchronized (mLock) {
                 if (generation[0] != mGeneration || mClosed) return;
