@@ -82,6 +82,10 @@ the design are [ADR 0047](decisions/0047-arm64-translation.md).
   LDXR value per id, so a store-exclusive could succeed against the other
   thread's value and an update was lost (a corrupt lock word or counter; the
   smoke test's 128-thread LL/SC count lost 40-55% of its increments).
+  The monitor's lock is one of 64 by address (patched): one spin lock for every
+  exclusive access made each atomic operation of a guest with many busy
+  threads wait for all the others (a Unity game's main thread spent a quarter
+  of its time spinning on it beside its job workers).
 
 - **Hints**: WFE waits for an event instead of being a no-op that turned a
   WFE spin-wait into a busy loop. An event is the thread's event register
