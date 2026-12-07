@@ -52,3 +52,8 @@ ro.sf.lcd_density=420
 ro.dalvik.vm.native.bridge=0
 persist.sys.locale=en-US
 persist.sys.timezone=UTC
+# Windows are drawn on the GPU (SkiaGL over ANGLE's Direct3D 11) where the default
+# adapter is recognized hardware, and on the CPU elsewhere (WARP, the Basic Render
+# Driver, no ANGLE): docs/hwui-auto-gpu.md. A full-screen SurfaceView game drew 8
+# frames a second through the CPU pipeline on Intel UHD graphics and 32 through this.
+debug.hwui.renderer=auto

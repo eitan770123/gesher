@@ -2,8 +2,11 @@
 
 Gesher already contains the SkiaGL -> ANGLE -> D3D11 renderer. Explicit
 `GESHER_HWUI_RENDERER=auto` selects it on recognized hardware, including
-Intel UHD/Iris Xe/Arc, after qualification. SkiaCpu remains the default
-for all processes until the physical acceptance below is recorded.
+Intel UHD/Iris Xe/Arc, after qualification. The selector's own default (no
+environment variable, no property) is still SkiaCpu with no probe; the shipped
+`app/build.prop` sets `debug.hwui.renderer=auto`, so an installed Gesher draws its
+windows on recognized hardware (first accepted on Intel UHD 0x9BCC: CubeStation
+full screen, 8 -> 32 frames a second, the frame identical) and on the CPU elsewhere.
 No WSA proprietary code is copied.
 
 ## Selection
