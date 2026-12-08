@@ -281,8 +281,17 @@ final class ContentService extends IContentService.Default {
             uri = UriGrants.checkedUri(uri, userHandle);
             owner = authenticatedCaller(null, false);
         }
-        if (!allowed(owner, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)) {
-            throw new SecurityException("Observing content requires URI read access");
+        if (owner != null) {
+            // AOSP's ContentService: the provider's gate, and below O a refusal only skips or
+            // (an authority nobody serves) is ignored.
+            String refusal = mAm.uriGrants().observeRefusal(owner, uri, 0);
+            if (refusal != null) {
+                if (targetSdkVersion >= android.os.Build.VERSION_CODES.O) throw new SecurityException(refusal);
+                if (!refusal.startsWith("Failed to find provider")) {
+                    android.util.Log.w("ContentService", "Ignoring content changes for " + uri + ": " + refusal);
+                    return;
+                }
+            }
         }
         Observer o = new Observer(uri, notifyForDescendants, observer, owner);
         try {
