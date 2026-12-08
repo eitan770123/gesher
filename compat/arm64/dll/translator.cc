@@ -2319,6 +2319,15 @@ DWORD WINAPI ProfilerThread(void*) {
       ProfileState st;
     };
     std::vector<Hot> hot;
+    // A guest thread that made no host call and ran no guest code all period,
+    // inside a host function: what it is waiting in, and the guest code that
+    // called it. A program that stops making progress is found here.
+    struct Waiting {
+      DWORD tid;
+      void* host_fn;
+      uint64_t caller;
+    };
+    std::vector<Waiting> waiting;
     const double seconds = static_cast<double>(now - period_start) / 1000.0;
     period_start = now;
     const size_t threads = g_envs.size();
@@ -2333,6 +2342,10 @@ DWORD WINAPI ProfilerThread(void*) {
         Hot h{env->tid_, cpu, {}, env->last_syscall_.load(std::memory_order_relaxed), st};
         for (int i = 0; i < 8; ++i) h.delta[i] = c[i] - st.base[i];
         hot.push_back(h);
+      }
+      if (c[0] == st.base[0] && c[7] == st.base[7]) {
+        void* fn = env->sampled_host_fn_.load(std::memory_order_relaxed);
+        if (fn != nullptr) waiting.push_back({env->tid_, fn, env->host_caller()});
       }
       st.period_user = st.user;
       std::memcpy(st.base, c, sizeof(c));
@@ -2372,6 +2385,14 @@ DWORD WINAPI ProfilerThread(void*) {
       PrintTop("guest pc  ", h.st.pcs, h.st.samples, 6);
       PrintTop("host call ", h.st.host_fns, h.st.samples, 4);
       PrintTop("host rip  ", h.st.rips, h.st.samples, 4);
+    }
+    for (const Waiting& w : waiting) {
+      const char* name = HostFunctionName(w.host_fn);
+      char label[96];
+      std::snprintf(label, sizeof(label), "  tid %lu: waiting all period in host call %s%s", w.tid,
+                    name != nullptr ? name : "", name != nullptr ? " " : "");
+      PrintWhere(label, reinterpret_cast<uint64_t>(w.host_fn));
+      PrintWhere("        called from guest ", w.caller);
     }
     std::fflush(stderr);
   }

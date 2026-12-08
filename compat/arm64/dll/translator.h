@@ -86,6 +86,9 @@ void SetGuestFpsr(uint32_t value);
 // A raw `SVC #0` in guest code: Linux arm64 syscall `nr` with x0..x5. Returns
 // the raw kernel result (-errno on failure).
 int64_t GuestRawSyscall(uint64_t nr, const uint64_t args[6]);
+// The libc name of a blocking host function a guest thread can be waiting in
+// (the profile's idle-thread report), or null.
+const char* HostFunctionName(const void* fn);
 
 // fork (guest_libc.cc, ADR 0092): the bionic shim calls these with its fork
 // set held. TryForkPrepare takes every translator lock or none (1 / 0);

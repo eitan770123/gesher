@@ -1001,6 +1001,37 @@ void* GuestSymbol(const char* name) {
   return it == g_overrides.end() ? nullptr : it->second;
 }
 
+const char* HostFunctionName(const void* fn) {
+  static const char* const kNames[] = {
+      "pthread_cond_wait", "pthread_cond_timedwait", "pthread_cond_timedwait_monotonic_np",
+      "pthread_cond_clockwait", "pthread_mutex_lock", "pthread_mutex_timedlock",
+      "pthread_rwlock_rdlock", "pthread_rwlock_wrlock", "pthread_join", "pthread_once",
+      "sem_wait", "sem_timedwait", "sem_clockwait", "syscall", "futex", "nanosleep",
+      "clock_nanosleep", "usleep", "sleep", "sched_yield", "poll", "ppoll", "select",
+      "pselect", "epoll_wait", "epoll_pwait", "read", "pread64", "readv", "write", "recv",
+      "recvfrom", "recvmsg", "send", "sendto", "sendmsg", "accept", "accept4", "connect",
+      "getaddrinfo", "gethostbyname", "open", "openat", "fopen", "fread", "fgets", "fwrite",
+      "fflush", "fsync", "close", "waitpid", "wait4", "sigsuspend", "sigwait", "pause",
+      "dlopen", "android_dlopen_ext", "dlsym", "ALooper_pollOnce", "ALooper_pollAll",
+      "AInputQueue_getEvent", "ANativeWindow_lock", "eglSwapBuffers", "eglMakeCurrent",
+      "eglCreateWindowSurface", "glFinish", "glReadPixels", "glClientWaitSync",
+      "AAudioStream_write", "AAudioStream_read", "AAudioStream_waitForStateChange",
+      "AAudioStream_requestStart", "AAudioStream_requestStop", "AMediaCodec_dequeueOutputBuffer",
+      "AMediaCodec_dequeueInputBuffer", "__system_property_wait", "__system_property_get",
+      "flock", "fcntl", "ioctl", "mmap", "munmap", "msync", "malloc", "free",
+  };
+  static void* resolved[sizeof(kNames) / sizeof(kNames[0])];
+  static std::once_flag once;
+  std::call_once(once, [] {
+    for (size_t i = 0; i < sizeof(kNames) / sizeof(kNames[0]); ++i) resolved[i] = Host(kNames[i]);
+  });
+  if (fn == nullptr) return nullptr;
+  for (size_t i = 0; i < sizeof(kNames) / sizeof(kNames[0]); ++i) {
+    if (resolved[i] == fn) return kNames[i];
+  }
+  return nullptr;
+}
+
 int64_t GuestRawSyscall(uint64_t nr, const uint64_t args[6]) {
   if (nr == 220) return GuestClone(args);  // clone: raw result already
   int64_t a[6];
