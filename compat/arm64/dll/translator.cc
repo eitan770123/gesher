@@ -882,6 +882,52 @@ bool FastmemEnabled() {
   return enabled;
 }
 
+// GESHER_ARM64_SYSCALL_TRACE=1: one stderr line per raw guest syscall (an SVC
+// the guest issues itself, not through libc): the number, its arguments, the
+// path of the calls that take one, and the result. What an app's own
+// environment probing asks the kernel is otherwise invisible.
+bool SyscallTraceEnabled() {
+  static const bool enabled = [] {
+    char v[8] = {};
+    DWORD n = GetEnvironmentVariableA("GESHER_ARM64_SYSCALL_TRACE", v, sizeof(v));
+    return n > 0 && v[0] == '1';
+  }();
+  return enabled;
+}
+
+void TraceRawSyscall(uint64_t nr, const uint64_t args[6], int64_t result) {
+  // aarch64 numbers whose argument `index` is a path.
+  int index = -1;
+  switch (nr) {
+    case 5: case 8: case 14: case 221: index = 0; break;   // setxattr, getxattr, removexattr, execve
+    case 27: case 33: case 34: case 35: case 48: case 53: case 54: case 56: case 78: case 79:
+    case 291: case 437: case 439: index = 1; break;        // inotify_add_watch, *at calls
+    default: break;
+  }
+  char path[200] = {};
+  if (index >= 0 && args[index] != 0) {
+    // A guest pointer may be anything: copy what is readable, 16 bytes at a time.
+    for (size_t at = 0; at + 16 < sizeof(path); at += 16) {
+      SIZE_T got = 0;
+      if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(args[index] + at),
+                             path + at, 16, &got) || got != 16) break;
+      if (std::memchr(path + at, 0, 16) != nullptr) break;
+    }
+    path[sizeof(path) - 1] = 0;
+    for (char& c : path) {
+      if (c != 0 && (static_cast<unsigned char>(c) < 0x20 || c == 0x7f)) c = '?';
+    }
+  }
+  std::fprintf(stderr,
+               "gesher arm64 syscall: tid %lu nr %llu (%llx, %llx, %llx, %llx)%s%s%s = %lld
+",
+               GetCurrentThreadId(), static_cast<unsigned long long>(nr),
+               static_cast<unsigned long long>(args[0]), static_cast<unsigned long long>(args[1]),
+               static_cast<unsigned long long>(args[2]), static_cast<unsigned long long>(args[3]),
+               index >= 0 ? " \"" : "", path, index >= 0 ? "\"" : "",
+               static_cast<long long>(result));
+}
+
 bool HostExecutable(uintptr_t addr) {
   uintptr_t page = addr & ~uintptr_t{0xFFF};
   {
@@ -1551,6 +1597,7 @@ class Env final : public A64::UserCallbacks {
         last_syscall_.store(jit->GetRegister(8), std::memory_order_relaxed);
         const uint64_t nr = jit->GetRegister(8);
         int64_t result = GuestRawSyscall(nr, args);
+        if (SyscallTraceEnabled()) TraceRawSyscall(nr, args, result);
         jit->SetRegister(0, static_cast<uint64_t>(result));
         // A fork-like clone's child starts on the stack it was given, if any.
         if (nr == 220 && result == 0 && args[1] != 0) jit->SetSP(args[1]);

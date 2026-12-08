@@ -140,6 +140,10 @@ the design are [ADR 0047](decisions/0047-arm64-translation.md).
   again on reuse (a failed commit frees the Env and makes a new one), so a
   pooled Env keeps only its code caches' commit.
 
+- **Raw syscalls**: `GESHER_ARM64_SYSCALL_TRACE=1` prints one stderr line per SVC the
+  guest issues itself (not through libc): number, arguments, the path of the
+  calls that take one, result. An anti-cheat or DRM library probes the system
+  this way, where no libc shim sees it.
 - **Profiling**: `GESHER_ARM64_PROFILE=<ms>` samples every busy guest thread
   each 10 ms and reports, every `<ms>`, the live guest threads, Jits and Env
   creations/reuses, then each thread above a quarter of a core: guest -> host calls, raw syscalls (and the last number), exclusive
