@@ -1007,7 +1007,12 @@ Node Lookup(const std::wstring& name, bool list) {
     // A link to /proc/<pid>, which is a directory to everyone that follows it.
     n.type = kDir;
   } else if (!IsSelf(p[1])) {
-    return n;
+    // Linux resolves /proc/<tid> for any thread of the group, though it lists
+    // only the group leader: the same directory, with that thread's comm,
+    // stat and status.
+    unsigned long tid;
+    if (!ParseNumber(p[1], &tid) || !IsOwnThread(tid)) return n;
+    n.tid = static_cast<DWORD>(tid);
   }
   static const char* const kProcessFiles[] = {"auxv", "cmdline", "comm",  "environ", "maps",
                                               "mounts", "stat",   "statm", "status"};
