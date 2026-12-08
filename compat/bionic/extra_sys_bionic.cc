@@ -619,8 +619,29 @@ int BIONIC_SYSV Mlockall(int flags) {
 int BIONIC_SYSV Munlockall() { return munlockall(); }
 int BIONIC_SYSV Zero2(const void*, size_t) { return 0; }
 int BIONIC_SYSV Zero1(int) { return 0; }
-int BIONIC_SYSV Mincore(void*, size_t len, unsigned char* vec) {
-  for (size_t i = 0; i < (len + 4095) / 4096; ++i) vec[i] = 1;
+// mincore(2): EINVAL for an address off a page boundary, ENOMEM when any page
+// of the range is not mapped, else every page reported resident. Code probes an
+// address with it before reading there (an anti-tamper library walking memory),
+// so "mapped" has to be the truth; residency is not something Windows tells
+// cheaply, and callers only read it as a hint.
+int BIONIC_SYSV Mincore(void* addr, size_t len, unsigned char* vec) {
+  const uintptr_t start = reinterpret_cast<uintptr_t>(addr);
+  if ((start & 4095) != 0) return errno = kEINVAL, -1;
+  const size_t pages = (len + 4095) / 4096;
+  if (pages != 0 && vec == nullptr) return errno = kEFAULT, -1;
+  const uintptr_t end = start + pages * 4096;
+  if (end < start) return errno = kENOMEM, -1;
+  for (uintptr_t at = start; at < end;) {
+    MEMORY_BASIC_INFORMATION mbi;
+    if (VirtualQuery(reinterpret_cast<void*>(at), &mbi, sizeof(mbi)) == 0 ||
+        mbi.State != MEM_COMMIT) {
+      return errno = kENOMEM, -1;
+    }
+    const uintptr_t region_end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+    if (region_end <= at) return errno = kENOMEM, -1;
+    at = region_end;
+  }
+  for (size_t i = 0; i < pages; ++i) vec[i] = 1;
   return 0;
 }
 int BIONIC_SYSV PosixMadvise(void*, size_t, int) { return 0; }

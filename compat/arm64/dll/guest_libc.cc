@@ -528,6 +528,17 @@ const SyscallMap kSyscalls[] = {
     {231, "munlockall", 'i'},  {233, "madvise", 'i'},     {278, "getrandom", 'l'},
     {279, "memfd_create", 'i'}, {284, "mlock2", 'i'},
     {260, "wait4", 'i'},
+    // What a library's own SVCs ask beyond file I/O: sleeping in pselect6 or
+    // ppoll (the kernel's extra sigset-size argument is past libc's), probing
+    // an address with mincore, the socket calls. ENOSYS for these is an answer
+    // no Android kernel gives.
+    {49, "chdir", 'i'},       {72, "pselect", 'i'},      {73, "ppoll", 'i'},
+    {135, "sigprocmask", 'i'}, {199, "socketpair", 'i'},  {200, "bind", 'i'},
+    {201, "listen", 'i'},     {202, "accept", 'i'},      {204, "getsockname", 'i'},
+    {205, "getpeername", 'i'}, {206, "sendto", 'l'},      {207, "recvfrom", 'l'},
+    {208, "setsockopt", 'i'}, {209, "getsockopt", 'i'},  {210, "shutdown", 'i'},
+    {211, "sendmsg", 'l'},    {212, "recvmsg", 'l'},     {227, "msync", 'i'},
+    {232, "mincore", 'i'},    {242, "accept4", 'i'},
 };
 std::unordered_map<uint32_t, std::pair<void*, char>> g_syscalls;
 
