@@ -116,8 +116,12 @@ int SemWaitUntil(void* s, const LinuxTimespec* abs, int clock) {
       if (left < 0) return errno = kETIMEDOUT, -1;
       ms = static_cast<DWORD>(left > 0x7ffffffe ? 0x7ffffffe : left);
     }
+    // A signal another thread directs at this one (pthread_kill, tgkill)
+    // interrupts the wait as it interrupts a futex wait on Linux: its handler
+    // runs here, then the wait goes on. A collector that stops the world
+    // with signals needs that of every thread blocked on a semaphore.
     uint32_t zero = 0;
-    WaitOnAddress(Word(s), &zero, 4, ms);
+    InterruptibleAddressWait(Word(s), &zero, 4, ms);
   }
 }
 int BIONIC_SYSV SemWait(void* s) { return SemWaitUntil(s, nullptr, 0); }
