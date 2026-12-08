@@ -919,8 +919,7 @@ void TraceRawSyscall(uint64_t nr, const uint64_t args[6], int64_t result) {
     }
   }
   std::fprintf(stderr,
-               "gesher arm64 syscall: tid %lu nr %llu (%llx, %llx, %llx, %llx)%s%s%s = %lld
-",
+               "gesher arm64 syscall: tid %lu nr %llu (%llx, %llx, %llx, %llx)%s%s%s = %lld\n",
                GetCurrentThreadId(), static_cast<unsigned long long>(nr),
                static_cast<unsigned long long>(args[0]), static_cast<unsigned long long>(args[1]),
                static_cast<unsigned long long>(args[2]), static_cast<unsigned long long>(args[3]),
