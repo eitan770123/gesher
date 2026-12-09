@@ -427,7 +427,10 @@ void InterruptGuestThread(uint32_t) {}
 [[noreturn]] void Terminate(int sig) {
   std::fprintf(stderr, "gesher bionic: signal %d (SIG%s) with its default action: terminating\n",
                sig, sig < 32 && kNames[sig] ? kNames[sig] : "RT");
-  if (DefaultDumpsCore(sig)) PrintGuestState();
+  // Also for the signals that dump no core: a program that ends itself (its own
+  // kill(getpid(), SIGKILL), as anti-tamper code does) names the guest code
+  // that did it; nothing is printed on a thread with no guest code under way.
+  PrintGuestState();
   // A forked child ends as Linux ends a process a signal kills: no stdio
   // flush (its buffers are copies of the parent's), no exit work, and an exit
   // code its parent reads as that signal (ADR 0092).
