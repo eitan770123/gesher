@@ -1022,6 +1022,20 @@ Node Lookup(const std::wstring& name, bool list) {
     n.file = p[1];
     return n;
   }
+  // /proc/net/{tcp,tcp6,udp,udp6}: the kernel socket tables.
+  if (p.size() == 3 && p[1] == "net" &&
+      (p[2] == "tcp" || p[2] == "tcp6" || p[2] == "udp" || p[2] == "udp6")) {
+    n.type = kFile;
+    n.file = "net/" + p[2];
+    return n;
+  }
+  if (p.size() == 2 && p[1] == "net") {  // the directory itself
+    n.type = kDir;
+    if (list) {
+      for (const char* f : {"tcp", "tcp6", "udp", "udp6"}) Add(&n.entries, f, DT_REG);
+    }
+    return n;
+  }
   // /proc/sys/kernel/random/boot_id.
   if (p[1] == "sys") {
     static const char* const kSysPath[] = {"sys", "kernel", "random"};
@@ -1147,8 +1161,26 @@ Node Lookup(const std::wstring& name, bool list) {
   return n;
 }
 
+// /proc/net/{tcp,tcp6,udp,udp6}: the kernel's socket tables. Every Android
+// device has these files; code that checks the environment (an app's own
+// anti-tamper scanning for a debugger's or instrumentation server's listening
+// port) reads them, and a device on which they are missing is itself a signal.
+// Gesher is not a network namespace with a readable socket table here, so it
+// serves the header a reader parses, with no rows: a valid table for a process
+// with no connections of its own to enumerate, and one in which no port the
+// reader looks for is ever present.
+std::string NetSocketTable(bool udp) {
+  return udp
+      ? "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt"
+        "   uid  timeout inode ref pointer drops\n"
+      : "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt"
+        "   uid  timeout inode\n";
+}
+
 std::string Content(const Node& n) {
   const std::string& f = n.file;
+  if (f == "net/tcp" || f == "net/tcp6") return NetSocketTable(false);
+  if (f == "net/udp" || f == "net/udp6") return NetSocketTable(true);
   if (f == "timezone") return WindowsZoneId();  // no newline: libcore reads it whole
   if (f == "cmdline") return Cmdline();
   if (f == "environ") return Environ();
