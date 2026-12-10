@@ -390,8 +390,7 @@ static bool ProcTraceOn() {
 }
 int BIONIC_SYSV Openat(int dirfd, const char* path, int flags, int mode) {
   if (ProcTraceOn() && path != nullptr && std::strstr(path, "proc") != nullptr)
-    std::fprintf(stderr, "gesher proctrace: openat %s
-", path);
+    std::fprintf(stderr, "gesher proctrace: openat %s\n", path);
   return openat(dirfd, path, flags, mode);
 }
 int BIONIC_SYSV Fstatat(int dirfd, const char* path, struct stat* st, int flags) {

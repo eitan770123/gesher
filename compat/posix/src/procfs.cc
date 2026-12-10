@@ -1120,9 +1120,7 @@ std::string Content(const Node& n) {
   if (f == "status") {
     std::string st = Status(n.tid);
     static const bool trace = []{ char b[8]{}; return GetEnvironmentVariableA("GESHER_PROC_TRACE", b, sizeof(b)) && b[0]=='1'; }();
-    if (trace) std::fprintf(stderr, "gesher proctrace: status tid=%lu
-%sgesher proctrace: status end
-", (unsigned long)n.tid, st.c_str());
+    if (trace) std::fprintf(stderr, "gesher proctrace: status tid=%lu\n%sgesher proctrace: status end\n", (unsigned long)n.tid, st.c_str());
     return st;
   }
   if (f == "stat") return Stat(n.tid);
@@ -1131,9 +1129,7 @@ std::string Content(const Node& n) {
   if (f == "maps") {
     std::string m = Maps();
     static const bool trace = []{ char b[8]{}; return GetEnvironmentVariableA("GESHER_PROC_TRACE", b, sizeof(b)) && b[0]=='1'; }();
-    if (trace) std::fprintf(stderr, "gesher proctrace: maps begin
-%sgesher proctrace: maps end
-", m.c_str());
+    if (trace) std::fprintf(stderr, "gesher proctrace: maps begin\n%sgesher proctrace: maps end\n", m.c_str());
     return m;
   }
   if (f == "meminfo") return Meminfo();

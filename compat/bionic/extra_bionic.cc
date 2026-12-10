@@ -1576,8 +1576,7 @@ int SystemPropertyGetValue(const char* name, char* value) {
   std::string v;
   if (!GetProp(name, &v)) v.clear();
   { static const bool trace = []{ char b[8]{}; return GetEnvironmentVariableA("GESHER_PROC_TRACE", b, sizeof(b)) && b[0]=='1'; }();
-    if (trace) std::fprintf(stderr, "gesher proctrace: getprop %s = \"%s\"
-", name ? name : "(null)", v.c_str()); }
+    if (trace) std::fprintf(stderr, "gesher proctrace: getprop %s = \"%s\"\n", name ? name : "(null)", v.c_str()); }
   if (name && std::strncmp(name, "ro.", 3) == 0 && v.size() >= 92) v = properties::kLongLegacyError;
   if (v.size() > 91) v.resize(91);  // PROP_VALUE_MAX - 1
   if (value != nullptr) std::memcpy(value, v.c_str(), v.size() + 1);

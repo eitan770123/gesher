@@ -430,8 +430,7 @@ bool ForceWrite(HANDLE process, uint64_t addr, uint64_t data, bool* code) {
 
 int64_t Request(int request, int pid, uint64_t addr, uint64_t data, bool syscall_abi) {
   static const bool trace = []{ char b[8]{}; return GetEnvironmentVariableA("GESHER_PROC_TRACE", b, sizeof(b)) && b[0]=='1'; }();
-  if (trace) std::fprintf(stderr, "gesher proctrace: ptrace request=%d pid=%d
-", request, pid);
+  if (trace) std::fprintf(stderr, "gesher proctrace: ptrace request=%d pid=%d\n", request, pid);
   switch (request) {
     case kTraceme:
       return Traceme();
