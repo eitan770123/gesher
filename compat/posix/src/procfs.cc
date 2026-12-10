@@ -48,6 +48,7 @@
 
 #include <algorithm>
 #include <mutex>
+#include <cstring>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -547,6 +548,37 @@ void Perms(const MEMORY_BASIC_INFORMATION& info, char perms[5]) {
   if (info.Type == MEM_MAPPED && (info.Protect & 0xff) != PAGE_WRITECOPY) perms[3] = 's';
 }
 
+// A named file mapping a real Android arm64 process would show: an app or
+// framework artifact, the dynamic linker, or time-zone data. Everything else
+// a file-backed run can name here is the Windows host the translator runs on
+// (its own DLLs and .exe, system fonts, .nls/.mui locale data) or a host
+// resource with no counterpart on a device. The guest process never loaded
+// those and must not see them in its own address space, no more than an app
+// on hardware sees the kernel or a hypervisor: Vmas() drops them, so maps and
+// map_files show only the guest's mappings. Matched on the path the mapping
+// resolves to (always '/'-rooted here).
+bool IsGuestMappedFile(const std::string& name) {
+  if (name.empty() || name[0] != '/') return true;  // anonymous, [stack], [heap]
+  auto ends = [&](const char* ext) {
+    size_t n = std::strlen(ext);
+    return name.size() >= n && name.compare(name.size() - n, n, ext) == 0;
+  };
+  // ART and app code, shared objects, and the odex/vdex/dex/dm that back them.
+  if (ends(".so") || ends(".apk") || ends(".oat") || ends(".art") || ends(".odex") ||
+      ends(".vdex") || ends(".dex") || ends(".jar") || ends(".dm"))
+    return true;
+  // The linker and tzdata, by basename.
+  size_t slash = name.rfind('/');
+  std::string base = slash == std::string::npos ? name : name.substr(slash + 1);
+  if (base == "linker64" || base == "linker" || base == "tzdata") return true;
+  // Device trees a mapping may legitimately name.
+  if (name.rfind("/apex/", 0) == 0 || name.rfind("/system/", 0) == 0 ||
+      name.rfind("/data/", 0) == 0 || name.rfind("/vendor/", 0) == 0 ||
+      name.rfind("/product/", 0) == 0)
+    return true;
+  return false;
+}
+
 // Every run of the address space. `inodes`: each file's device and inode
 // (a stat per file mapping), which only maps shows.
 std::vector<Vma> Vmas(bool inodes) {
@@ -592,6 +624,10 @@ std::vector<Vma> Vmas(bool inodes) {
                info.AllocationBase == heap_info.AllocationBase) {
       name = "[heap]";
     }
+    // A Windows PE image (the translator's own DLLs and .exe) or any other
+    // host file the guest never loaded: not part of its address space on a
+    // device, so leave it out of maps and map_files entirely.
+    if (info.Type == MEM_IMAGE || !IsGuestMappedFile(name)) continue;
     Vma v;
     v.start = reinterpret_cast<unsigned long long>(base);
     v.end = reinterpret_cast<unsigned long long>(address);
