@@ -34,6 +34,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <cstdio>
 #include <windows.h>
 // bcrypt.h needs windows.h first.
 #include <bcrypt.h>
@@ -1116,11 +1117,25 @@ std::string Content(const Node& n) {
   if (f == "cmdline") return Cmdline();
   if (f == "environ") return Environ();
   if (f == "comm") return (n.tid != 0 ? ThreadComm(n.tid) : ProcessComm()) + "\n";
-  if (f == "status") return Status(n.tid);
+  if (f == "status") {
+    std::string st = Status(n.tid);
+    static const bool trace = []{ char b[8]{}; return GetEnvironmentVariableA("GESHER_PROC_TRACE", b, sizeof(b)) && b[0]=='1'; }();
+    if (trace) std::fprintf(stderr, "gesher proctrace: status tid=%lu
+%sgesher proctrace: status end
+", (unsigned long)n.tid, st.c_str());
+    return st;
+  }
   if (f == "stat") return Stat(n.tid);
   if (f == "statm") return Statm();
   if (f == "auxv") return Auxv();
-  if (f == "maps") return Maps();
+  if (f == "maps") {
+    std::string m = Maps();
+    static const bool trace = []{ char b[8]{}; return GetEnvironmentVariableA("GESHER_PROC_TRACE", b, sizeof(b)) && b[0]=='1'; }();
+    if (trace) std::fprintf(stderr, "gesher proctrace: maps begin
+%sgesher proctrace: maps end
+", m.c_str());
+    return m;
+  }
   if (f == "meminfo") return Meminfo();
   if (f == "cpuinfo") return Cpuinfo();
   if (f == "cpu_list") {

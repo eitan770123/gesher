@@ -384,7 +384,14 @@ void WidenStat(struct stat* st) {
   }
 }
 
+static bool ProcTraceOn() {
+  static const bool on = []{ char b[8]{}; return GetEnvironmentVariableA("GESHER_PROC_TRACE", b, sizeof(b)) && b[0]=='1'; }();
+  return on;
+}
 int BIONIC_SYSV Openat(int dirfd, const char* path, int flags, int mode) {
+  if (ProcTraceOn() && path != nullptr && std::strstr(path, "proc") != nullptr)
+    std::fprintf(stderr, "gesher proctrace: openat %s
+", path);
   return openat(dirfd, path, flags, mode);
 }
 int BIONIC_SYSV Fstatat(int dirfd, const char* path, struct stat* st, int flags) {
