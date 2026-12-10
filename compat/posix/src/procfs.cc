@@ -677,12 +677,59 @@ bool FileMappingAt(unsigned long long start, unsigned long long end, Vma* out) {
   return true;
 }
 
+// The Android path a mapped file would have on a device. Gesher serves the
+// guest's files from its own install and data directories under the Windows
+// profile, and a mapping names the file by the Windows path its handle
+// resolves to (GetMappedFileName), e.g.
+//   .../Local/Gesher/data/app/<pkg>/lib/arm64/libfoo.so
+//   .../Programs/Gesher/framework/x86_64/boot.oat
+// No process on a device has a Windows profile path -- or an x86_64 boot
+// image -- in its maps, and the Windows one also leaks the user's account
+// name. Present each run under the location a device uses, so the guest sees
+// an Android filesystem view of its own address space. Only the text of maps
+// changes; map_files and every actual open still use the real file.
+std::string AndroidizePath(const std::string& name) {
+  if (name.empty() || name[0] != '/') return name;  // [stack], [heap], anonymous
+  auto after = [&](const char* mark) -> const char* {
+    size_t i = name.find(mark);
+    return i == std::string::npos ? nullptr : name.c_str() + i + std::strlen(mark);
+  };
+  std::string out;
+  if (const char* t = after("/Gesher/data/")) {
+    out = std::string("/data/") + t;  // app code and app data
+  } else if (const char* t2 = after("/Gesher/system/")) {
+    out = std::string("/system/") + t2;  // framework-res.apk and the like
+  } else if (const char* t3 = after("/Gesher/framework/")) {
+    out = std::string("/system/framework/") + t3;  // boot image (x86_64 -> arm64 below)
+  } else if (const char* t4 = after("/Gesher/tzdata/")) {
+    (void)t4;
+    out = "/apex/com.android.tzdata/etc/tz/tzdata";
+  } else if (const char* j = after("/Gesher/")) {
+    // A boot-classpath jar directly in the install directory.
+    std::string base = j;
+    if (base.find('/') == std::string::npos && base.size() > 4 &&
+        base.compare(base.size() - 4, 4, ".jar") == 0) {
+      bool art = base.rfind("core-", 0) == 0;
+      out = (art ? "/apex/com.android.art/javalib/" : "/system/framework/") + base;
+    } else {
+      out = name;
+    }
+  } else {
+    out = name;  // already an Android path (e.g. /system/bin/linker64)
+  }
+  // A device of this ABI labels its code directories arm64, never x86_64 (the
+  // host ABI the translator's ART happens to build its boot image for).
+  for (size_t i = out.find("x86_64"); i != std::string::npos; i = out.find("x86_64", i))
+    out.replace(i, 6, "arm64");
+  return out;
+}
+
 std::string Maps() {
   std::string s;
   for (const Vma& v : Vmas(true)) {
     s += Format("%08llx-%08llx %s %08llx %02x:%02x %llu", v.start, v.end, v.perms, v.offset,
                 v.major, v.minor, v.inode);
-    if (!v.name.empty()) s += "                          " + v.name;
+    if (!v.name.empty()) s += "                          " + AndroidizePath(v.name);
     s += '\n';
   }
   return s;
