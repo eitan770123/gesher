@@ -117,6 +117,7 @@ java -XX:+UnlockDiagnosticVMOptions -XX:-BytecodeVerificationRemote -cp "$gencp"
   android.app.trust.ITrustManager \
   android.credentials.ICredentialManager \
   android.hardware.biometrics.IAuthService \
+  android.hardware.fingerprint.IFingerprintService \
   android.content.pm.IShortcutService \
   android.content.pm.ICrossProfileApps \
   android.view.ISensitiveContentProtectionManager \
