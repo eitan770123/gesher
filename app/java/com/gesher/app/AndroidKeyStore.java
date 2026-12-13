@@ -926,7 +926,10 @@ public final class AndroidKeyStore extends Provider {
                 // ADR 0099: when this process's store is TPM-wrapped, seal the whole
                 // serialized store in a GKSE envelope under the TPM-held master key.
                 byte[] fileBytes = wrapForWrite(blob, file);
-                java.util.Arrays.fill(blob, (byte) 0);
+                // The plain path returns blob itself; only a distinct (encrypted) result
+                // means blob is a spent copy to wipe. Wiping blob when it IS fileBytes
+                // would write zeros to the store.
+                if (fileBytes != blob) java.util.Arrays.fill(blob, (byte) 0);
                 if (fileBytes == null) {
                     throw new KeyStoreException("the TPM wrapping key is unavailable;"
                             + " the AndroidKeyStore was not written");
