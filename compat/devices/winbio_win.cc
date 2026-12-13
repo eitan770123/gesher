@@ -200,6 +200,10 @@ struct Verification {
   // The worker's final result, handed to the prompt; Next reports it once the
   // prompt is gone.
   std::atomic<int> outcome{kFailed};
+  // True while the worker is in, or has committed to entering, WinBioVerify. The
+  // handshake with `requested` lets a cancel either be seen by the worker before it
+  // starts or reach an in-flight verify, so a cancel-before-start is never lost.
+  std::atomic<bool> active{false};
 
   // Events for Next.
   std::mutex lock;
@@ -235,8 +239,16 @@ void Push(Verification* v, int event) {
 void RequestClose(Verification* v, int reason) {
   int none = -1;
   if (!v->requested.compare_exchange_strong(none, reason)) return;
-  HRESULT hr = Api()->cancel(v->session);
-  if (FAILED(hr)) Log("WinBioCancel", hr);
+  // Cancel only when the worker is in or entering WinBioVerify. If it has not yet
+  // committed (active == false), its re-check of `requested` after setting `active`
+  // makes it see this request and stop before verifying; issuing a cancel now would
+  // be consumed by no operation and lost, stranding the worker when it then blocks.
+  // Sequentially-consistent ordering between this CAS/load and the worker's
+  // store(active)/load(requested) guarantees one side observes the other.
+  if (v->active.load()) {
+    HRESULT hr = Api()->cancel(v->session);
+    if (FAILED(hr)) Log("WinBioCancel", hr);
+  }
 }
 
 DWORD WINAPI VerifyThread(void* parameter) {
@@ -253,8 +265,18 @@ DWORD WINAPI VerifyThread(void* parameter) {
     ULONG unit = 0;
     BOOLEAN match = FALSE;
     ULONG reject = 0;
+    // Commit to verifying, then re-check: if a cancel set `requested` in the window
+    // since the check above, stop here instead of entering a verify that only a
+    // (now-lost) cancel could unblock.
+    v->active.store(true);
+    if (v->requested.load() != -1) {
+      v->active.store(false);
+      result = v->requested.load();
+      break;
+    }
     // Blocks until the prompt has focus and a finger is on the reader.
     HRESULT hr = api->verify(v->session, &v->identity, kSubtypeAny, &unit, &match, &reject);
+    v->active.store(false);
     if (SUCCEEDED(hr) && match) {
       result = kVerified;
       break;

@@ -433,8 +433,10 @@ public final class AndroidKeyStore extends Provider {
 
         /**
          * The store bytes of a file read from disk: a GKSE file decrypted with the master
-         * key, or the bytes unchanged when they are a plain store. Null when the file is a
-         * GKSE envelope whose TPM wrapping key is gone (an orphaned store the caller resets).
+         * key, or the bytes unchanged when they are a plain store. Null when a GKSE envelope
+         * could not be unwrapped; the caller then distinguishes a definitive orphan
+         * ({@code sWrappingKeyMissing}, to reset) from a recoverable failure (to preserve
+         * the files and fail the load).
          */
         private static byte[] unwrapForRead(byte[] bytes, File file)
                 throws java.security.GeneralSecurityException {
@@ -774,11 +776,20 @@ public final class AndroidKeyStore extends Provider {
                 throw new UnreadableStore("Cannot decrypt AndroidKeyStore", failure);
             }
             if (store == null) {
-                // A GKSE envelope whose TPM wrapping key is gone: the keys cannot be
-                // recovered. Reset the orphaned store so the next write starts fresh.
                 java.util.Arrays.fill(bytes, (byte) 0);
-                resetOrphanedStore(f);
-                return empty();
+                if (sWrappingKeyMissing) {
+                    // Definitive: the TPM wrapping key is gone (NO_KEY), so the keys this
+                    // envelope holds are unrecoverable. Reset the orphaned store so the next
+                    // write starts fresh.
+                    resetOrphanedStore(f);
+                    return empty();
+                }
+                // Recoverable or unclassified: missing natives, an unreadable wrap file, a
+                // canceled prompt or a transient TPM error. The keys may still be recoverable
+                // on a later attempt (a new process re-reads the files), so preserve the store
+                // and the wrap file and fail this load instead of deleting them.
+                throw new UnreadableStore(
+                        "Cannot unwrap AndroidKeyStore: the TPM wrapping key is unavailable", null);
             }
             try {
                 return parse(store, cached, modified, bytes.length);
