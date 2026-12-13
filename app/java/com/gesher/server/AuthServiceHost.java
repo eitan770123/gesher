@@ -74,6 +74,26 @@ final class AuthServiceHost implements AuthService.Host {
         }
     }
 
+    private Boolean mTpmAvailable;  // cached: TPM presence does not change at runtime
+
+    @Override
+    public synchronized boolean isTpmAvailable() {
+        if (mTpmAvailable != null) return mTpmAvailable;
+        boolean available = false;
+        try {
+            WindowsKeyWrap wrap = WindowsKeyWrap.create();
+            if (wrap != null) available = wrap.status(new int[1]) == WindowsKeyWrap.READY;
+        } catch (RuntimeException e) {
+            SystemServer.log("auth: TPM status not available: " + e);
+        }
+        mTpmAvailable = available;
+        // Diagnostic (2026-12-06): the TPM answer decides the fingerprint
+        // strength (STRONG/WEAK) and is cached for the process lifetime — log
+        // it the one time it is computed.
+        SystemServer.log("auth: TPM available: " + available);
+        return available;
+    }
+
     @Override
     public CharSequence string(String name) {
         Resources res = Resources.getSystem();
@@ -98,6 +118,9 @@ final class AuthServiceHost implements AuthService.Host {
             case "fingerprint_or_screen_lock_dialog_default_subtitle":
                 return res.getString(com.android.internal.R.string
                         .fingerprint_or_screen_lock_dialog_default_subtitle);
+            // The legacy FingerprintManager prompt's button (FingerprintService).
+            case "cancel":
+                return res.getString(com.android.internal.R.string.cancel);
             default:
                 throw new IllegalArgumentException("auth string " + name);
         }

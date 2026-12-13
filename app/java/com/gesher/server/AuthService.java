@@ -25,6 +25,7 @@ import android.hardware.biometrics.SensorPropertiesInternal;
 import android.os.Binder;
 import android.os.IBinder;
 import android.os.RemoteException;
+import android.os.SystemClock;
 import android.os.UserHandle;
 
 import java.util.ArrayList;
@@ -38,7 +39,9 @@ import java.util.List;
  * whether a biometric or the PIN was used and binds no key, so it is never a biometric
  * sensor. The one biometric sensor is the PC's fingerprint reader through the Windows
  * Biometric Framework ({@link WindowsFingerprintBackend}, ADR 0098): a fingerprint match
- * of the signed-in Windows user, BIOMETRIC_WEAK (Class 2), never STRONG. The answers are
+ * of the signed-in Windows user. Its strength follows the TPM (ADR 0099 phase 2):
+ * Class 2 (BIOMETRIC_WEAK) without one, Class 3 (BIOMETRIC_STRONG) when the machine
+ * has one, because only then can a match release a hardware-bound key. The answers are
  * those of AOSP's PreAuthInfo: with no reader (or no backend), biometrics are
  * {@code BIOMETRIC_ERROR_NO_HARDWARE}; a request that needs STRONG finds the WEAK sensor
  * insufficient. The device credential is available exactly when {@code trust} says the
@@ -46,6 +49,12 @@ import java.util.List;
  * {@code credentialAvailable}), and is then confirmed through {@link WindowsHelloBackend}.
  * With no backend (the natives are not there) a confirmation ends with
  * {@code BIOMETRIC_ERROR_HW_UNAVAILABLE}; nothing succeeds without a real verification.
+ *
+ * <p>Every confirmation records an auth token (who, when, what kind), and
+ * {@link #getLastAuthenticationTime} answers it: that is the channel the keystore uses
+ * to release a key that requires authentication (ADR 0099 phase 2). A key-bound request
+ * ({@code operationId != 0}) runs like any other (amended 2026-12-07): apps build the
+ * CryptoObject and ask once, so requiring an earlier authentication refused them all.
  *
  * <p>Like BiometricService, one session at a time: a new prompt that can start cancels
  * the current one (BIOMETRIC_ERROR_CANCELED to its client), {@link #cancelAuthentication}
@@ -72,6 +81,14 @@ public final class AuthService extends IAuthService.Default {
         /** ITrustManager.isDeviceSecure: the device has a credential the user can confirm. */
         boolean isDeviceSecure(int userId);
 
+        /**
+         * Whether this machine has a TPM whose Platform Crypto Provider opens and reports
+         * hardware backing (WindowsKeyWrap.status() == READY, ADR 0099 phase 2). The
+         * fingerprint sensor is STRONG only then: only a TPM can hold the key a match
+         * releases. TPM presence does not change at runtime, so the answer may be cached.
+         */
+        boolean isTpmAvailable();
+
         /** A framework string, by its com.android.internal.R.string name. */
         CharSequence string(String name);
 
@@ -93,10 +110,19 @@ public final class AuthService extends IAuthService.Default {
     private static final int CREDENTIAL_NOT_ENROLLED = 9;
     private static final int MANDATORY_BIOMETRIC_UNAVAILABLE_ERROR = 13;
 
-    /** The fingerprint reader's strength: Class 2 (BIOMETRIC_WEAK, ADR 0098). It binds no
-     * key, so it is never Class 3: a request that needs STRONG finds it insufficient, and a
-     * keystore-bound request is never confirmed (see start()). */
-    static final int FINGERPRINT_STRENGTH = Authenticators.BIOMETRIC_WEAK;
+    /**
+     * The fingerprint reader's strength (ADR 0098, ADR 0099 phase 2): Class 2
+     * (BIOMETRIC_WEAK) on a machine without a TPM, Class 3 (BIOMETRIC_STRONG) when the
+     * machine has one. The sensor is STRONG only when a match can release a
+     * hardware-bound key: phase 1 wraps the keystore's keys in the TPM, and phase 2
+     * releases an auth-bound key only with a fresh auth token. Without a TPM there is
+     * no hardware-bound key, so the sensor stays Class 2 and a request that needs
+     * STRONG finds it insufficient.
+     */
+    private int fingerprintStrength() {
+        return mHost.isTpmAvailable() ? Authenticators.BIOMETRIC_STRONG
+                : Authenticators.BIOMETRIC_WEAK;
+    }
     /** AOSP's fingerprint timed lockout (LockoutFrameworkImpl): 30 s after it is hit. */
     static final long LOCKOUT_MS = 30_000;
 
@@ -106,10 +132,29 @@ public final class AuthService extends IAuthService.Default {
     private final Object mLock = new Object();
     private long mNextRequestId = 1;  // guarded by mLock
     private Session mSession;         // guarded by mLock: the prompt being shown
-    private long mLockoutUntil;       // guarded by mLock: System.nanoTime() / 1e6, 0 = none
-    /** When the user last confirmed, by kind (now(), 0 = never). Guarded by mLock. */
-    private long mLastFingerprintAuthentication;
-    private long mLastCredentialAuthentication;
+    private long mLockoutUntil;       // guarded by mLock: now(), 0 = none
+    /** One recorded authentication: who confirmed, when, and what it satisfies. */
+    private static final class AuthToken {
+        final long id;
+        final int userId;
+        final String packageName;
+        /** The authenticators this confirmation satisfies (a strength, or DEVICE_CREDENTIAL). */
+        final int authenticators;
+        final long time;  // now(), SystemClock.elapsedRealtime(), ms
+
+        AuthToken(long id, int userId, String packageName, int authenticators, long time) {
+            this.id = id;
+            this.userId = userId;
+            this.packageName = packageName;
+            this.authenticators = authenticators;
+            this.time = time;
+        }
+    }
+
+    private long mNextTokenId = 1;  // guarded by mLock
+    /** The latest confirmation of each kind (null = never). Guarded by mLock. */
+    private AuthToken mLastFingerprintToken;
+    private AuthToken mLastCredentialToken;
 
     public AuthService(Host host, WindowsHelloBackend backend) {
         this(host, backend, null);
@@ -213,29 +258,57 @@ public final class AuthService extends IAuthService.Default {
     public int canAuthenticate(String opPackageName, int userId, int authenticators) {
         checkUser(userId);
         validate(authenticators);
-        return toBiometricManager(toBiometricConstant(status(authenticators, userId)[1]));
+        int result = toBiometricManager(toBiometricConstant(status(authenticators, userId)[1]));
+        // Diagnostic (2026-12-06): apps like Bit hide the fingerprint option when
+        // this answers an error, with no trace of why — log the question and the
+        // answer. Package names and authenticator masks are not secrets.
+        SystemServer.log("auth: canAuthenticate " + opPackageName + " authenticators="
+                + authenticators + " -> " + result);
+        return result;
     }
 
     @Override
     public long getLastAuthenticationTime(int userId, int authenticators) {
         checkUser(userId);
-        // The time of the last confirmation of this kind, or no authentication: the
-        // confirmation itself is real (a fingerprint match, a Windows Hello confirmation),
-        // and this answers only when it happened. It releases no key: auth-bound keys stay
-        // refused until phase 3 wraps them (ADR 0091), and operationId requests are never
-        // confirmed here. A STRONG request has no sensor to have confirmed it.
+        // The time of the last confirmation that satisfies these authenticators, or no
+        // authentication: the confirmation itself is real (a fingerprint match, a Windows
+        // Hello confirmation), and this answers only when it happened. This is the channel
+        // the keystore uses to release a key that requires authentication (ADR 0099
+        // phase 2): a fingerprint token satisfies a request only when the strength it
+        // was recorded with covers it — a WEAK match never answers a STRONG request.
+        long last = lastAuthenticationTime(userId, authenticators);
+        return last == 0 ? BiometricManager.BIOMETRIC_NO_AUTHENTICATION : last;
+    }
+
+    /** The latest recorded confirmation satisfying {@code authenticators}, or 0. */
+    private long lastAuthenticationTime(int userId, int authenticators) {
         int biometric = authenticators & Authenticators.BIOMETRIC_MIN_STRENGTH;
         boolean credential = (authenticators & Authenticators.DEVICE_CREDENTIAL) != 0;
         long last = 0;
         synchronized (mLock) {
-            if (biometric == Authenticators.BIOMETRIC_WEAK && mLastFingerprintAuthentication != 0) {
-                last = Math.max(last, mLastFingerprintAuthentication);
+            if (biometric != 0 && mLastFingerprintToken != null
+                    && mLastFingerprintToken.userId == userId
+                    && (mLastFingerprintToken.authenticators & ~biometric) == 0) {
+                last = Math.max(last, mLastFingerprintToken.time);
             }
-            if (credential && mLastCredentialAuthentication != 0) {
-                last = Math.max(last, mLastCredentialAuthentication);
+            if (credential && mLastCredentialToken != null
+                    && mLastCredentialToken.userId == userId) {
+                last = Math.max(last, mLastCredentialToken.time);
             }
         }
-        return last == 0 ? BiometricManager.BIOMETRIC_NO_AUTHENTICATION : last;
+        return last;
+    }
+
+    /**
+     * A match through FingerprintManager (FingerprintService): the same reader, so the same
+     * record of the last authentication as a prompt's match.
+     */
+    void noteFingerprintVerified(int userId, String packageName) {
+        synchronized (mLock) {
+            mLockoutUntil = 0;
+            mLastFingerprintToken = new AuthToken(mNextTokenId++, userId, packageName,
+                    fingerprintStrength(), now());
+        }
     }
 
     @Override
@@ -388,16 +461,16 @@ public final class AuthService extends IAuthService.Default {
         int[] status = status(session.authenticators, session.userId);
         if (status[1] != AUTHENTICATOR_OK) {
             // getPreAuthenticateStatus: the current prompt, if any, keeps running.
+            // Diagnostic (2026-12-06): log the refusal, so a prompt that never
+            // appears leaves a trace of why.
+            SystemServer.log("auth: start refused: pre-auth status " + status[1]
+                    + " (operationId=" + session.operationId + ")");
             error(session, status[0], toBiometricConstant(status[1]));
             return;
         }
-        if (session.operationId != 0) {
-            // Never a key (ADR 0098): no auth token exists to bind this operation to, so a
-            // keystore-bound request is never confirmed, by either prompt. The current prompt,
-            // if any, keeps running, as for a pre-authentication failure.
-            error(session, status[0], BiometricConstants.BIOMETRIC_ERROR_HW_UNAVAILABLE);
-            return;
-        }
+        // A key-bound request (a CryptoObject) runs like any other (ADR 0099, amended
+        // 2026-12-07): apps build the Cipher and ask once, with no earlier prompt to have
+        // left a token, so requiring one refused every such request (banking apps).
         Session previous;
         synchronized (mLock) {
             previous = mSession;
@@ -409,10 +482,14 @@ public final class AuthService extends IAuthService.Default {
             int unusable = lockedOut() ? BiometricConstants.BIOMETRIC_ERROR_LOCKOUT
                     : BiometricConstants.BIOMETRIC_SUCCESS;
             if (unusable == BiometricConstants.BIOMETRIC_SUCCESS) {
+                SystemServer.log("auth: start fingerprint prompt (operationId="
+                        + session.operationId + ")");
                 startFingerprint(session, credential);
                 return;
             }
             if (!credential) {
+                SystemServer.log("auth: start refused: fingerprint locked out (operationId="
+                        + session.operationId + ")");
                 error(session, BiometricAuthenticator.TYPE_FINGERPRINT, unusable);
                 return;
             }
@@ -420,12 +497,16 @@ public final class AuthService extends IAuthService.Default {
         }
         int unavailable = unavailable(session);
         if (unavailable != BiometricConstants.BIOMETRIC_SUCCESS) {
+            SystemServer.log("auth: start refused: credential unavailable " + unavailable
+                    + " (operationId=" + session.operationId + ")");
             error(session, BiometricAuthenticator.TYPE_CREDENTIAL, unavailable);
             return;
         }
         if (!link(session)) return;
         synchronized (mLock) {
             mSession = session;
+            SystemServer.log("auth: start credential prompt (operationId="
+                    + session.operationId + ")");
             verifyCredential(session);
         }
     }
@@ -505,7 +586,8 @@ public final class AuthService extends IAuthService.Default {
             if (mSession != session || !session.fingerprint) return;  // ended or switched
             if (result == WindowsFingerprintBackend.VERIFIED) {
                 mLockoutUntil = 0;
-                mLastFingerprintAuthentication = now();
+                mLastFingerprintToken = new AuthToken(mNextTokenId++, session.userId,
+                        session.fingerprintRequest.packageName, fingerprintStrength(), now());
             }
             if (result == WindowsFingerprintBackend.LOCKOUT) {
                 long until = now() + LOCKOUT_MS;
@@ -564,19 +646,21 @@ public final class AuthService extends IAuthService.Default {
         }
     }
 
+    /**
+     * The clock auth times are recorded on (ADR 0099 phase 2): elapsedRealtime, the
+     * system-wide monotonic clock AOSP's getLastAuthenticationTime returns — not nanoTime,
+     * whose origin is per-JVM and meaningless across processes. The keystore runs in the
+     * app's process and compares against this same clock.
+     */
     private static long now() {
-        return System.nanoTime() / 1_000_000;
+        return SystemClock.elapsedRealtime();
     }
 
     /**
-     * Why a credential confirmation cannot be offered, or BIOMETRIC_SUCCESS. A request bound
-     * to a keystore operation cannot be honoured: Gesher's keystore cannot receive the auth
-     * token AuthSession would add (ADR 0091), so it is never reported as confirmed.
+     * Why a credential confirmation cannot be offered, or BIOMETRIC_SUCCESS.
      */
     private int unavailable(Session session) {
-        if (session.operationId != 0 || mBackend == null) {
-            return BiometricConstants.BIOMETRIC_ERROR_HW_UNAVAILABLE;
-        }
+        if (mBackend == null) return BiometricConstants.BIOMETRIC_ERROR_HW_UNAVAILABLE;
         switch (mBackend.availability()) {
             case WindowsHelloBackend.AVAILABLE:
                 return BiometricConstants.BIOMETRIC_SUCCESS;
@@ -596,7 +680,8 @@ public final class AuthService extends IAuthService.Default {
         session.unlink();
         if (result == WindowsHelloBackend.VERIFIED) {
             synchronized (mLock) {
-                mLastCredentialAuthentication = now();
+                mLastCredentialToken = new AuthToken(mNextTokenId++, session.userId,
+                        session.request.packageName, Authenticators.DEVICE_CREDENTIAL, now());
             }
             try {
                 session.receiver.onAuthenticationSucceeded(
@@ -696,14 +781,24 @@ public final class AuthService extends IAuthService.Default {
      */
     private int fingerprintStatus(int authenticators) {
         int availability = fingerprintAvailability();
-        if (availability == WindowsFingerprintBackend.NO_HARDWARE) return BIOMETRIC_NO_HARDWARE;
-        int requested = authenticators & Authenticators.BIOMETRIC_MIN_STRENGTH;
-        if ((FINGERPRINT_STRENGTH & ~requested) != 0) return BIOMETRIC_INSUFFICIENT_STRENGTH;
-        if (availability == WindowsFingerprintBackend.NOT_ENROLLED) return BIOMETRIC_NOT_ENROLLED;
-        if (availability != WindowsFingerprintBackend.AVAILABLE) {
-            return BIOMETRIC_HARDWARE_NOT_DETECTED;
+        int strength = fingerprintStrength();
+        int result;
+        if (availability == WindowsFingerprintBackend.NO_HARDWARE) {
+            result = BIOMETRIC_NO_HARDWARE;
+        } else if ((strength & ~(authenticators & Authenticators.BIOMETRIC_MIN_STRENGTH)) != 0) {
+            result = BIOMETRIC_INSUFFICIENT_STRENGTH;
+        } else if (availability == WindowsFingerprintBackend.NOT_ENROLLED) {
+            result = BIOMETRIC_NOT_ENROLLED;
+        } else if (availability != WindowsFingerprintBackend.AVAILABLE) {
+            result = BIOMETRIC_HARDWARE_NOT_DETECTED;
+        } else {
+            result = AUTHENTICATOR_OK;
         }
-        return AUTHENTICATOR_OK;
+        // Diagnostic (2026-12-06): the strength and the reader state decide
+        // whether an app offers fingerprint at all — log them with the answer.
+        SystemServer.log("auth: fingerprint status authenticators=" + authenticators
+                + " strength=" + strength + " availability=" + availability + " -> " + result);
+        return result;
     }
 
     /**

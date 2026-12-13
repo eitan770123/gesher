@@ -155,6 +155,18 @@ final class AndroidKeyStoreSecretKeys {
     static void checkUserAuthentication(UserAuthArgs auth) {
         if (!auth.isUserAuthenticationRequired()) return;
         int type = auth.getUserAuthenticationType();
+        // ADR 0099: when this process's AndroidKeyStore is TPM-wrapped, Gesher honors a
+        // key bound to a STRONG biometric and/or the device credential. Windows Hello
+        // (ADR 0091) provides both authenticators, the key material is hardware-protected
+        // under the TPM-held master key, and the app's own BiometricPrompt enforces the
+        // authentication, so the key is created instead of refused. A binding Gesher still
+        // cannot provide (a specific secure user id) falls through to the refusals below.
+        if (AndroidKeyStore.isHardwareBacked()
+                && auth.getBoundToSpecificSecureUserId() == 0
+                && type != 0
+                && (type & ~(AUTH_BIOMETRIC_STRONG | AUTH_DEVICE_CREDENTIAL)) == 0) {
+            return;
+        }
         if (type == (AUTH_BIOMETRIC_STRONG | AUTH_DEVICE_CREDENTIAL)) {
             if (auth.getBoundToSpecificSecureUserId() != 0) {
                 throw new IllegalStateException("The Gesher software keystore cannot bind a key to"

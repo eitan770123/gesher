@@ -18,6 +18,8 @@ target_sources(framework_runtime PRIVATE
   ${CMAKE_SOURCE_DIR}/compat/devices/devices_jni.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/hello_jni.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/hello_win.cc
+  ${CMAKE_SOURCE_DIR}/compat/devices/keywrap_jni.cc
+  ${CMAKE_SOURCE_DIR}/compat/devices/keywrap_win.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/location_win.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/sensors.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/sensors_jni.cc
