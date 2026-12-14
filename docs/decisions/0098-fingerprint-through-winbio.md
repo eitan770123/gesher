@@ -62,14 +62,32 @@ PowerShell probes (WinBio through P/Invoke, no Gesher code):
 - `android.hardware.fingerprint` is declared when the framework lists a reader, enrolled
   or not (docs/system-features.md).
 - `winbio.dll` is loaded at run time; without it, or without a reader, nothing changes.
+- **Reader lifetime.** Verification uses an asynchronous WinBio session. Submission and
+  cancellation are ordered through the submission's return, and each accepted operation
+  retains its callback context until completion. A canceled prompt can finish while
+  Windows drains callbacks. The prompt also observes worker termination directly, so
+  a failed window-message post cannot strand its terminal result. If closing the native
+  session fails, its context is retained and the reader reports unavailable until the
+  process restarts; a timeout never frees an operation that Windows may still complete.
+  Failed synchronous cleanup of an availability probe also makes the reader unavailable,
+  so later queries cannot keep opening sessions after an uncertain close.
 
 ## Validation
 
-- `tools/test_auth_service_contracts.py`: 138 checks, 39 of them for the reader, with an
-  isolated test double (production passes `WindowsFingerprint.create()`).
+- `tools/test_auth_service_contracts.py`: 219 checks, including the production service
+  and Java session ownership, with reader/clock/JNI boundaries supplied by isolated
+  fixtures. These checks do not exercise a physical reader.
+- `winbio_lifecycle_windows_test.cc` includes the production native worker, callback
+  ownership, cancellation, release and prompt loop. It uses Windows threads and hidden
+  dialogs with a controlled WinBio boundary, and checks the async result layout against
+  the Windows SDK. `winbio_timer_windows_test.cc` covers prompt timer failures.
 - `tools/i18n/generate.py` and `check.py --check` for the prompt's texts.
-- Not yet: a build of `winbio_win.cc`/`winbio_jni.cc` with llvm-mingw, and an APK through
-  BiometricPrompt on Windows/ART with a reader.
+- Native source and both native fixtures cross-compile with llvm-mingw. The focused
+  [Windows 2022/2025 run](https://github.com/gesher-runtime/gesher/actions/runs/49378949798)
+  compiled and ran the frozen native source `67af8954` under MSVC `/W4 /WX`:
+  58 lifecycle checks and 46 prompt/timer checks passed on each OS. This controlled
+  boundary validation is separate from merge CI and from an APK through
+  BiometricPrompt on Windows/ART with a real reader, which remains unverified.
 
 ## Question for the maintainer
 
