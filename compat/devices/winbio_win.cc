@@ -70,9 +70,38 @@ struct WinbioUnitSchema {  // WINBIO_UNIT_SCHEMA
   DWORD firmware_minor;
 };
 
+// The prefix of WINBIO_ASYNC_RESULT through Parameters.Verify. The framework
+// allocates and frees the complete structure; we never allocate one ourselves.
+// Parameters has 8-byte alignment in the SDK union (for example EnrollSelect).
+struct WinbioAsyncResult {
+  ULONG session;
+  ULONG operation;
+  ULONGLONG sequence;
+  LONGLONG timestamp;
+  HRESULT status;
+  ULONG unit;
+  PVOID user_data;
+  union alignas(8) {
+    struct {
+      BOOLEAN match;
+      ULONG reject;
+    } verify;
+  } parameters;
+};
+
+using WinbioCompletion = void(CALLBACK*)(WinbioAsyncResult*);
+constexpr int kNotifyCallback = 1;      // WINBIO_ASYNC_NOTIFY_CALLBACK
+constexpr ULONG kOperationClose = 2;   // WINBIO_OPERATION_CLOSE
+constexpr ULONG kOperationVerify = 3;  // WINBIO_OPERATION_VERIFY
+// A failed close leaves the session's lifetime uncertain. Stop admitting new
+// sessions instead of repeatedly retaining reader resources after that failure.
+std::atomic<bool> reader_teardown_failed{false};
+
 struct WinbioApi {
   HRESULT(WINAPI* enum_units)(ULONG, WinbioUnitSchema**, SIZE_T*);
   HRESULT(WINAPI* open_session)(ULONG, ULONG, ULONG, ULONG*, SIZE_T, GUID*, ULONG*);
+  HRESULT(WINAPI* async_open_session)(ULONG, ULONG, ULONG, ULONG*, SIZE_T, GUID*, int,
+                                     HWND, UINT, WinbioCompletion, PVOID, BOOL, ULONG*);
   HRESULT(WINAPI* close_session)(ULONG);
   HRESULT(WINAPI* enum_enrollments)(ULONG, ULONG, WinbioIdentity*, UCHAR**, SIZE_T*);
   HRESULT(WINAPI* verify)(ULONG, WinbioIdentity*, UCHAR, ULONG*, BOOLEAN*, ULONG*);
@@ -94,6 +123,7 @@ const WinbioApi* Api() {
     if (module == nullptr) return false;
     return Resolve(module, "WinBioEnumBiometricUnits", &api.enum_units) &&
            Resolve(module, "WinBioOpenSession", &api.open_session) &&
+           Resolve(module, "WinBioAsyncOpenSession", &api.async_open_session) &&
            Resolve(module, "WinBioCloseSession", &api.close_session) &&
            Resolve(module, "WinBioEnumEnrollments", &api.enum_enrollments) &&
            Resolve(module, "WinBioVerify", &api.verify) &&
@@ -182,6 +212,7 @@ struct Verification {
   std::wstring title, subtitle, description, negative;
   bool credential_allowed = false;
   HWND owner = nullptr;
+  const WinbioApi* api = nullptr;
   ULONG session = 0;
   WinbioIdentity identity{};
   enum GesherUiLanguage language = GESHER_UI_EN;
@@ -200,10 +231,20 @@ struct Verification {
   // The worker's final result, handed to the prompt; Next reports it once the
   // prompt is gone.
   std::atomic<int> outcome{kFailed};
-  // True while the worker is in, or has committed to entering, WinBioVerify. The
-  // handshake with `requested` lets a cancel either be seen by the worker before it
-  // starts or reach an in-flight verify, so a cancel-before-start is never lost.
-  std::atomic<bool> active{false};
+  // The caller and every accepted asynchronous WinBio call own one reference.
+  // A canceled prompt may finish before Windows delivers its final callbacks.
+  std::atomic<unsigned> references{1};
+  // Serialize submission and cancellation through the return of the asynchronous
+  // API call. A successful submission has then been accepted by Windows; setting
+  // a flag before entering a synchronous WinBioVerify cannot establish that.
+  std::mutex reader_submission;
+  bool reader_pending = false;   // reader_submission
+  bool reader_finished = false;  // reader_submission
+  std::mutex reader_result;
+  std::condition_variable reader_changed;
+  bool reader_ready = false;     // reader_result
+  HRESULT reader_status = E_FAIL;
+  BOOLEAN reader_match = FALSE;
 
   // Events for Next.
   std::mutex lock;
@@ -222,6 +263,7 @@ struct Verification {
   int shake_frame = 0;
   RECT icon_home{};
   bool animate = true;
+  bool terminal_displayed = false;
 };
 
 namespace {
@@ -234,49 +276,112 @@ void Push(Verification* v, int event) {
   v->changed.notify_all();
 }
 
-// Asks the reader to stop: the worker's WinBioVerify returns WINBIO_E_CANCELED
-// and the first requested reason becomes the result.
-void RequestClose(Verification* v, int reason) {
-  int none = -1;
-  if (!v->requested.compare_exchange_strong(none, reason)) return;
-  // Cancel only when the worker is in or entering WinBioVerify. If it has not yet
-  // committed (active == false), its re-check of `requested` after setting `active`
-  // makes it see this request and stop before verifying; issuing a cancel now would
-  // be consumed by no operation and lost, stranding the worker when it then blocks.
-  // Sequentially-consistent ordering between this CAS/load and the worker's
-  // store(active)/load(requested) guarantees one side observes the other.
-  if (v->active.load()) {
-    HRESULT hr = Api()->cancel(v->session);
-    if (FAILED(hr)) Log("WinBioCancel", hr);
+void Retain(Verification* v) {
+  v->references.fetch_add(1);
+}
+
+void Drop(Verification* v) {
+  if (v->references.fetch_sub(1) == 1) delete v;
+}
+
+void CALLBACK ReaderCompleted(WinbioAsyncResult* result) {
+  Verification* v = static_cast<Verification*>(result->user_data);
+  const bool verified = result->operation == kOperationVerify;
+  const bool closed = result->operation == kOperationClose;
+  const HRESULT status = result->status;
+  const BOOLEAN match = verified && SUCCEEDED(status) ? result->parameters.verify.match : FALSE;
+  v->api->free(result);
+  if (closed && FAILED(status)) {
+    reader_teardown_failed.store(true);
+    Log("WinBioCloseSession (reader disabled until process restart)", status);
+    // Keep the completion reference as the uncertain session's lifetime owner.
+    return;
   }
+  if (!verified && FAILED(status)) Log("WinBio asynchronous completion", status);
+  if (verified) {
+    {
+      std::lock_guard<std::mutex> guard(v->reader_result);
+      v->reader_status = status;
+      v->reader_match = match;
+      v->reader_ready = true;
+    }
+    v->reader_changed.notify_all();
+  }
+  // Includes the framework's separate cancel and close completion notifications.
+  // This is the callback's last access to v, even if the caller has released it.
+  Drop(v);
+}
+
+void CloseReader(Verification* v) {
+  Retain(v);
+  HRESULT hr = v->api->close_session(v->session);
+  if (FAILED(hr)) {
+    reader_teardown_failed.store(true);
+    Log("WinBioCloseSession (reader disabled until process restart)", hr);
+    // No completion was accepted, but the session is not known to be closed.
+    // Keep this reference as its owner, with new sessions disabled.
+  }
+}
+
+// The first close request wins. Cancellation is submitted only after the verify
+// submission has returned; an early request prevents submission altogether.
+void RequestClose(Verification* v, int reason) {
+  std::lock_guard<std::mutex> submission(v->reader_submission);
+  if (v->reader_finished) return;
+  {
+    std::lock_guard<std::mutex> result(v->reader_result);
+    int none = -1;
+    if (!v->requested.compare_exchange_strong(none, reason)) return;
+  }
+  if (v->reader_pending) {
+    Retain(v);
+    HRESULT hr = v->api->cancel(v->session);
+    if (FAILED(hr)) {
+      Log("WinBioCancel", hr);
+      Drop(v);
+    }
+  }
+  // The prompt can finish while Windows drains the canceled operation. Its
+  // callback reference retains the context; neither a timeout nor a UI teardown
+  // frees an operation which Windows may still complete.
+  v->reader_changed.notify_all();
 }
 
 DWORD WINAPI VerifyThread(void* parameter) {
   Verification* v = static_cast<Verification*>(parameter);
-  const WinbioApi* api = Api();
   int failures = 0;
   int result = kFailed;
   for (;;) {
-    int requested = v->requested.load();
-    if (requested != -1) {
-      result = requested;
-      break;
+    HRESULT hr;
+    {
+      std::lock_guard<std::mutex> submission(v->reader_submission);
+      {
+        std::lock_guard<std::mutex> completed(v->reader_result);
+        if (v->requested.load() != -1) break;
+        v->reader_ready = false;
+      }
+      v->reader_pending = true;
+      Retain(v);
+      hr = v->api->verify(v->session, &v->identity, kSubtypeAny, nullptr, nullptr, nullptr);
+      if (FAILED(hr)) {
+        v->reader_pending = false;
+        Drop(v);
+      }
     }
-    ULONG unit = 0;
     BOOLEAN match = FALSE;
-    ULONG reject = 0;
-    // Commit to verifying, then re-check: if a cancel set `requested` in the window
-    // since the check above, stop here instead of entering a verify that only a
-    // (now-lost) cancel could unblock.
-    v->active.store(true);
-    if (v->requested.load() != -1) {
-      v->active.store(false);
-      result = v->requested.load();
-      break;
+    if (SUCCEEDED(hr)) {
+      std::unique_lock<std::mutex> completed(v->reader_result);
+      v->reader_changed.wait(completed, [v] {
+        return v->reader_ready || v->requested.load() != -1;
+      });
+      hr = v->reader_status;
+      match = v->reader_match;
     }
-    // Blocks until the prompt has focus and a finger is on the reader.
-    HRESULT hr = api->verify(v->session, &v->identity, kSubtypeAny, &unit, &match, &reject);
-    v->active.store(false);
+    {
+      std::lock_guard<std::mutex> submission(v->reader_submission);
+      v->reader_pending = false;
+      if (v->requested.load() != -1) break;
+    }
     if (SUCCEEDED(hr) && match) {
       result = kVerified;
       break;
@@ -295,16 +400,19 @@ DWORD WINAPI VerifyThread(void* parameter) {
       continue;
     }
     if (hr == kCanceledHr) {
-      requested = v->requested.load();
-      result = requested != -1 ? requested : kCanceled;
+      result = kCanceled;
       break;
     }
     Log("WinBioVerify", hr);
     result = kFailed;
     break;
   }
-  v->outcome.store(result);
-  PostMessageW(v->dialog_handle.load(), kMsgDone, static_cast<WPARAM>(result), 0);
+  {
+    std::lock_guard<std::mutex> submission(v->reader_submission);
+    v->reader_finished = true;
+    if (v->requested.load() != -1) result = v->requested.load();
+    v->outcome.store(result);
+  }
   return 0;
 }
 
@@ -550,6 +658,7 @@ INT_PTR CALLBACK PromptProc(HWND dialog, UINT message, WPARAM wparam, LPARAM lpa
   if (v == nullptr) return FALSE;
   switch (message) {
     case kMsgMismatch:
+      if (v->terminal_displayed) return TRUE;
       SetLook(v, Look::kMismatch, GesherUiText(v->language, "fingerprint_not_recognized"));
       if (v->animate) {
         v->shake_frame = 0;
@@ -557,9 +666,12 @@ INT_PTR CALLBACK PromptProc(HWND dialog, UINT message, WPARAM wparam, LPARAM lpa
       }
       return TRUE;
     case kMsgBadCapture:
+      if (v->terminal_displayed) return TRUE;
       SetLook(v, Look::kWaiting, GesherUiText(v->language, "fingerprint_bad_capture"));
       return TRUE;
     case kMsgDone: {
+      if (v->terminal_displayed) return TRUE;
+      v->terminal_displayed = true;
       const int result = static_cast<int>(wparam);
       EnableWindow(GetDlgItem(dialog, kIdNegative), FALSE);
       EnableWindow(GetDlgItem(dialog, kIdCredential), FALSE);
@@ -678,6 +790,34 @@ INT_PTR CALLBACK PromptProc(HWND dialog, UINT message, WPARAM wparam, LPARAM lpa
   return GesherHostThemeEvent(dialog, &v->theme, message, wparam, lparam, -1);
 }
 
+// Observe worker termination independently of the window's message queue. A
+// failed PostMessage must not strand a finished verification or its prompt.
+void RunPromptLoop(Verification* v, HWND dialog) {
+  bool delivered = false;
+  for (;;) {
+    const DWORD count = delivered ? 0 : 1;
+    DWORD signaled = MsgWaitForMultipleObjectsEx(count, count ? &v->worker : nullptr,
+                                                INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    if (!delivered && signaled == WAIT_OBJECT_0) {
+      delivered = true;
+      SendMessageW(dialog, kMsgDone, static_cast<WPARAM>(v->outcome.load()), 0);
+      continue;
+    }
+    if (signaled != WAIT_OBJECT_0 + count) break;
+    MSG msg;
+    while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+      if (msg.message == WM_QUIT) return;
+      if (!IsDialogMessageW(dialog, &msg)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+      }
+    }
+  }
+  // A failed wait is a prompt failure, not permission to free a running reader.
+  RequestClose(v, kCanceled);
+  if (IsWindow(dialog)) DestroyWindow(dialog);
+}
+
 // The prompt's thread: shows the prompt, runs the verification beside it, and
 // reports the result once the prompt is gone.
 DWORD WINAPI PromptThread(void* parameter) {
@@ -744,13 +884,7 @@ DWORD WINAPI PromptThread(void* parameter) {
   v->shown = true;
   SetEvent(v->ready);
 
-  MSG msg;
-  while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-    if (!IsDialogMessageW(dialog, &msg)) {
-      TranslateMessage(&msg);
-      DispatchMessageW(&msg);
-    }
-  }
+  RunPromptLoop(v, dialog);
   // The prompt is gone. If it went before the reader answered (it should not),
   // stop the reader so the worker returns.
   if (WaitForSingleObject(v->worker, 0) == WAIT_TIMEOUT) RequestClose(v, kCanceled);
@@ -761,11 +895,12 @@ DWORD WINAPI PromptThread(void* parameter) {
   return 0;
 }
 
-}  // namespace
-
-int Availability(HRESULT* hr) {
+int ReaderAvailability(const WinbioApi* api, HRESULT* hr) {
   *hr = S_OK;
-  const WinbioApi* api = Api();
+  if (reader_teardown_failed.load()) {
+    *hr = HRESULT_FROM_WIN32(ERROR_NOT_READY);
+    return -1;
+  }
   if (api == nullptr) return kNoHardware;
   WinbioUnitSchema* units = nullptr;
   SIZE_T count = 0;
@@ -808,14 +943,31 @@ int Availability(HRESULT* hr) {
       answer = -1;
     }
   }
-  api->close_session(session);
+  r = api->close_session(session);
   api->free(units);
+  if (FAILED(r)) {
+    Log("WinBioCloseSession (availability)", r);
+    reader_teardown_failed.store(true);
+    *hr = r;
+    return -1;
+  }
   return answer;
+}
+
+}  // namespace
+
+int Availability(HRESULT* hr) {
+  return ReaderAvailability(Api(), hr);
 }
 
 Verification* Start(DWORD pid, const Prompt& prompt, StartFailure* failure, HRESULT* hr) {
   *failure = StartFailure::kNone;
   *hr = S_OK;
+  if (reader_teardown_failed.load()) {
+    *failure = StartFailure::kWindows;
+    *hr = HRESULT_FROM_WIN32(ERROR_NOT_READY);
+    return nullptr;
+  }
   const WinbioApi* api = Api();
   if (api == nullptr) {
     *failure = StartFailure::kWindows;
@@ -828,6 +980,7 @@ Verification* Start(DWORD pid, const Prompt& prompt, StartFailure* failure, HRES
     return nullptr;
   }
   Verification* v = new Verification;
+  v->api = api;
   v->title = prompt.title != nullptr ? prompt.title : L"";
   v->subtitle = prompt.subtitle != nullptr ? prompt.subtitle : L"";
   v->description = prompt.description != nullptr ? prompt.description : L"";
@@ -841,10 +994,13 @@ Verification* Start(DWORD pid, const Prompt& prompt, StartFailure* failure, HRES
     delete v;
     return nullptr;
   }
-  HRESULT r = api->open_session(kTypeFingerprint, kPoolSystem, kFlagDefault, nullptr, 0,
-                                kDatabaseDefault, &v->session);
+  // Only opening is synchronous. Verify, cancel and close use asynchronous
+  // completions, so submission can be ordered before cancellation.
+  HRESULT r = api->async_open_session(kTypeFingerprint, kPoolSystem, kFlagDefault, nullptr, 0,
+                                      kDatabaseDefault, kNotifyCallback, nullptr, 0,
+                                      ReaderCompleted, v, FALSE, &v->session);
   if (FAILED(r)) {
-    Log("WinBioOpenSession", r);
+    Log("WinBioAsyncOpenSession", r);
     *failure = StartFailure::kWindows;
     *hr = r;
     delete v;
@@ -860,10 +1016,10 @@ Verification* Start(DWORD pid, const Prompt& prompt, StartFailure* failure, HRES
       CloseHandle(v->ui_thread);
     }
     if (v->ready != nullptr) CloseHandle(v->ready);
-    api->close_session(v->session);
+    CloseReader(v);
     *failure = StartFailure::kWindows;
     *hr = HRESULT_FROM_WIN32(ERROR_CANNOT_MAKE);
-    delete v;
+    Drop(v);
     return nullptr;
   }
   return v;
@@ -887,8 +1043,8 @@ void Release(Verification* v) {
   CloseHandle(v->ui_thread);
   if (v->worker != nullptr) CloseHandle(v->worker);
   CloseHandle(v->ready);
-  Api()->close_session(v->session);
-  delete v;
+  CloseReader(v);
+  Drop(v);
 }
 
 }  // namespace gesher::devices::fingerprint
