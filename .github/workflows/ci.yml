@@ -319,6 +319,17 @@ jobs:
         run: |
           & .\winbio-timer-windows.exe
           if ($LASTEXITCODE -ne 0) { throw 'Fingerprint prompt timer contracts failed' }
+      - name: Build asynchronous fingerprint lifecycle contracts without WinBio hardware
+        if: ${{ !cancelled() }}
+        shell: cmd
+        run: cl /nologo /std:c++17 /EHsc /W4 /WX /D_WIN32_WINNT=0x0A00 tests\biometrics\winbio_lifecycle_windows_test.cc /Fe:winbio-lifecycle-windows.exe user32.lib gdi32.lib advapi32.lib
+      - name: Fingerprint submission, cancellation and deferred callback ownership
+        if: ${{ !cancelled() }}
+        timeout-minutes: 2
+        shell: pwsh
+        run: |
+          & .\winbio-lifecycle-windows.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Fingerprint lifecycle contracts failed' }
       - name: Exact native reader ownership and handle reuse controls
         if: ${{ !cancelled() }}
         shell: pwsh
