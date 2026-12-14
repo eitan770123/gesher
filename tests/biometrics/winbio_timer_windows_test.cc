@@ -199,6 +199,10 @@ void SuccessfulTimers() {
   SendMessageW(dialog, kMsgDone, kVerified, 0);
   Check(IsWindow(dialog) && RequestedTimer(kTimerHold, kHoldVerifiedMs),
         "a verified result retains its configured hold when scheduling succeeds");
+  SendMessageW(dialog, kMsgMismatch, 0, 0);
+  SendMessageW(dialog, kMsgBadCapture, 0, 0);
+  Check(v.look == Look::kVerified,
+        "late cosmetic messages cannot replace the terminal presentation");
   Check(!IsWindowEnabled(GetDlgItem(dialog, kIdNegative)) &&
             !IsWindowEnabled(GetDlgItem(dialog, kIdCredential)),
         "terminal controls are disabled during the hold");
