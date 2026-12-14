@@ -100,7 +100,7 @@ final class AndroidKeyStorePrivateKeys {
                 spec.isDigestsSpecified() ? spec.getDigests() : null,
                 spec.isRandomizedEncryptionRequired(), spec.getKeyValidityStart(),
                 spec.getKeyValidityForOriginationEnd(), spec.getKeyValidityForConsumptionEnd()))
-                .withUses(spec.getMaxUsageCount());
+                .withUses(spec.getMaxUsageCount()).withUserAuth(spec);
     }
 
     private static Authorization mgf1(java.util.Set<String> digests, Authorization authorization)
@@ -126,7 +126,7 @@ final class AndroidKeyStorePrivateKeys {
                 spec.isDigestsSpecified() ? spec.getDigests() : null,
                 spec.isRandomizedEncryptionRequired(), spec.getKeyValidityStart(),
                 spec.getKeyValidityForOriginationEnd(), spec.getKeyValidityForConsumptionEnd()))
-                .withUses(spec.getMaxUsageCount());
+                .withUses(spec.getMaxUsageCount()).withUserAuth(spec);
     }
 
     /**

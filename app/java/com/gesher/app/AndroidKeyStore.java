@@ -199,6 +199,13 @@ public final class AndroidKeyStore extends Provider {
      */
     private static final int USES_MAGIC = 0x474b5335;
 
+    /**
+     * "GKS6": GKS5 with each authorization's user-authentication policy (ADR 0099). Written
+     * only while a key requires user authentication, so a store without one stays readable by
+     * versions that know GKS4/GKS5.
+     */
+    private static final int AUTH_POLICY_MAGIC = 0x474b5336;
+
     /** One alias: a secret key, a private key and its chain, or a trusted certificate. */
     static final class Entry {
         final int kind;
@@ -806,11 +813,13 @@ public final class AndroidKeyStore extends Provider {
                 throws IOException, java.security.GeneralSecurityException {
             DataInputStream in = new DataInputStream(new ByteArrayInputStream(bytes));
             int magic = in.readInt();
-            if (magic != USES_MAGIC && magic != MAGIC && magic != REVISION_MAGIC && magic != AUTH_MAGIC
-                    && magic != LEGACY_MAGIC) {
+            if (magic != AUTH_POLICY_MAGIC && magic != USES_MAGIC && magic != MAGIC
+                    && magic != REVISION_MAGIC && magic != AUTH_MAGIC && magic != LEGACY_MAGIC) {
                 throw new IOException("not a Gesher key store");
             }
-            boolean current = magic == MAGIC || magic == USES_MAGIC;
+            boolean current = magic == MAGIC || magic == USES_MAGIC || magic == AUTH_POLICY_MAGIC;
+            boolean withUses = magic == USES_MAGIC || magic == AUTH_POLICY_MAGIC;
+            boolean withAuthPolicy = magic == AUTH_POLICY_MAGIC;
             UUID revision = current || magic == REVISION_MAGIC
                     ? new UUID(in.readLong(), in.readLong()) : null;
             if (cached != null && revision != null && revision.equals(cached.revision())) {
@@ -866,7 +875,7 @@ public final class AndroidKeyStore extends Provider {
                     if (!current && kind != SECRET || kind == TRUSTED) {
                         throw new IOException("Invalid AndroidKeyStore authorization");
                     }
-                    authorization = Authorization.read(in, current, magic == USES_MAGIC);
+                    authorization = Authorization.read(in, current, withUses, withAuthPolicy);
                 }
                 if (kind == SECRET && authorization == null) {
                     // A symmetric key from before authorizations: restricted like Android's,
@@ -905,11 +914,18 @@ public final class AndroidKeyStore extends Provider {
             try {
                 java.io.ByteArrayOutputStream buffer = new java.io.ByteArrayOutputStream();
                 try (DataOutputStream out = new DataOutputStream(buffer)) {
-                    boolean uses = false;
+                    boolean uses = false, authPolicy = false;
                     for (Entry entry : next.entries().values()) {
-                        uses |= entry.authorization != null && entry.authorization.limited();
+                        if (entry.authorization != null) {
+                            uses |= entry.authorization.limited();
+                            authPolicy |= entry.authorization.userAuth.required;
+                        }
                     }
-                    out.writeInt(uses ? USES_MAGIC : MAGIC);
+                    // Write the lowest format that carries the features present, so a store
+                    // without usage counts or auth policy stays readable by older versions.
+                    int magic = authPolicy ? AUTH_POLICY_MAGIC : uses ? USES_MAGIC : MAGIC;
+                    boolean withUses = magic == USES_MAGIC || magic == AUTH_POLICY_MAGIC;
+                    out.writeInt(magic);
                     out.writeLong(next.revision().getMostSignificantBits());
                     out.writeLong(next.revision().getLeastSignificantBits());
                     out.writeInt(next.entries().size());
@@ -929,7 +945,9 @@ public final class AndroidKeyStore extends Provider {
                         out.writeInt(parts.length - 1);
                         for (int i = 1; i < parts.length; i++) writeBytes(out, parts[i]);
                         out.writeBoolean(entry.authorization != null);
-                        if (entry.authorization != null) entry.authorization.write(out, uses);
+                        if (entry.authorization != null) {
+                            entry.authorization.write(out, withUses, authPolicy);
+                        }
                     }
                     out.flush();
                 }

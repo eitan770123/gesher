@@ -239,7 +239,7 @@ final class AndroidKeyStoreSecretKeys {
                 spec.isDigestsSpecified() ? spec.getDigests() : null,
                 spec.isRandomizedEncryptionRequired(), spec.getKeyValidityStart(),
                 spec.getKeyValidityForOriginationEnd(), spec.getKeyValidityForConsumptionEnd())
-                .withUses(spec.getMaxUsageCount());
+                .withUses(spec.getMaxUsageCount()).withUserAuth(spec);
     }
 
     static Authorization imported(String algorithm, int bits, KeyProtection spec)
@@ -250,7 +250,7 @@ final class AndroidKeyStoreSecretKeys {
                 spec.isDigestsSpecified() ? spec.getDigests() : null,
                 spec.isRandomizedEncryptionRequired(), spec.getKeyValidityStart(),
                 spec.getKeyValidityForOriginationEnd(), spec.getKeyValidityForConsumptionEnd())
-                .withUses(spec.getMaxUsageCount()).forNewKey();
+                .withUses(spec.getMaxUsageCount()).forNewKey().withUserAuth(spec);
     }
 
     /**
@@ -334,16 +334,58 @@ final class AndroidKeyStoreSecretKeys {
          */
         final int uses;
 
+        /** The user-authentication policy this key was created with (ADR 0099). */
+        final UserAuth userAuth;
+
+        /**
+         * A key's user-authentication policy: whether a user authentication is required to use
+         * the key, which authenticators satisfy it, and for how long one authentication stays
+         * valid ({@code getUserAuthenticationValidityDurationSeconds}; {@code <= 0} means every
+         * use needs a fresh one). Persisted in store format GKS6; older formats read as NONE.
+         */
+        static final class UserAuth {
+            static final UserAuth NONE = new UserAuth(false, 0, 0);
+            final boolean required;
+            final int type;             // KeyProperties.AUTH_* bitmask
+            final int validitySeconds;  // <= 0: per-operation (a fresh authentication each use)
+
+            UserAuth(boolean required, int type, int validitySeconds) {
+                this.required = required;
+                this.type = type;
+                this.validitySeconds = validitySeconds;
+            }
+
+            static UserAuth of(UserAuthArgs spec) {
+                if (!spec.isUserAuthenticationRequired()) return NONE;
+                return new UserAuth(true, spec.getUserAuthenticationType(),
+                        spec.getUserAuthenticationValidityDurationSeconds());
+            }
+
+            void write(DataOutputStream out) throws IOException {
+                out.writeBoolean(required);
+                out.writeInt(type);
+                out.writeInt(validitySeconds);
+            }
+
+            static UserAuth read(DataInputStream in) throws IOException {
+                boolean required = in.readBoolean();
+                int type = in.readInt();
+                int validitySeconds = in.readInt();
+                return required ? new UserAuth(required, type, validitySeconds) : NONE;
+            }
+        }
+
         Authorization(UUID id, int bits, int origin, int purposes, String[] modes,
                 String[] paddings, String[] signaturePaddings, String[] digests, boolean randomized,
                 Date start, Date originationEnd, Date consumptionEnd) {
             this(id, bits, origin, purposes, modes, paddings, signaturePaddings, digests, new String[0],
-                    randomized, start, originationEnd, consumptionEnd, UNRESTRICTED_USAGE_COUNT);
+                    randomized, start, originationEnd, consumptionEnd, UNRESTRICTED_USAGE_COUNT, UserAuth.NONE);
         }
 
         Authorization(UUID id, int bits, int origin, int purposes, String[] modes,
                 String[] paddings, String[] signaturePaddings, String[] digests, String[] mgf1Digests,
-                boolean randomized, Date start, Date originationEnd, Date consumptionEnd, int uses) {
+                boolean randomized, Date start, Date originationEnd, Date consumptionEnd, int uses,
+                UserAuth userAuth) {
             this.uses = uses;
             this.mgf1Digests = mgf1Digests;
             this.id = id;
@@ -358,6 +400,7 @@ final class AndroidKeyStoreSecretKeys {
             this.start = start;
             this.originationEnd = originationEnd;
             this.consumptionEnd = consumptionEnd;
+            this.userAuth = userAuth;
         }
 
         Authorization forNewKey() {
@@ -367,19 +410,19 @@ final class AndroidKeyStoreSecretKeys {
         Authorization withId(UUID newId) {
             return new Authorization(newId, bits, origin, purposes, modes, paddings,
                     signaturePaddings, digests, mgf1Digests, randomized, start, originationEnd, consumptionEnd,
-                    uses);
+                    uses, userAuth);
         }
 
         Authorization withBits(int keyBits) {
             return new Authorization(id, keyBits, origin, purposes, modes, paddings,
                     signaturePaddings, digests, mgf1Digests, randomized, start, originationEnd, consumptionEnd,
-                    uses);
+                    uses, userAuth);
         }
 
         Authorization withMgf1Digests(String[] digests) {
             return new Authorization(id, bits, origin, purposes, modes, paddings,
                     signaturePaddings, this.digests, digests, randomized, start, originationEnd, consumptionEnd,
-                    uses);
+                    uses, userAuth);
         }
 
         /** {@code count}: KeyGenParameterSpec/KeyProtection getMaxUsageCount(). */
@@ -389,7 +432,18 @@ final class AndroidKeyStoreSecretKeys {
             }
             return new Authorization(id, bits, origin, purposes, modes, paddings,
                     signaturePaddings, digests, mgf1Digests, randomized, start, originationEnd, consumptionEnd,
-                    count);
+                    count, userAuth);
+        }
+
+        /** The policy from a key's creation spec (ADR 0099); applied last, so with* carry it. */
+        Authorization withUserAuth(UserAuthArgs spec) {
+            return withStoredAuth(UserAuth.of(spec));
+        }
+
+        Authorization withStoredAuth(UserAuth ua) {
+            return new Authorization(id, bits, origin, purposes, modes, paddings,
+                    signaturePaddings, digests, mgf1Digests, randomized, start, originationEnd, consumptionEnd,
+                    uses, ua);
         }
 
         boolean limited() {
@@ -401,7 +455,7 @@ final class AndroidKeyStoreSecretKeys {
             if (uses <= 1) throw new IllegalStateException("The last use deletes the key");
             return new Authorization(id, bits, origin, purposes, modes, paddings,
                     signaturePaddings, digests, mgf1Digests, randomized, start, originationEnd, consumptionEnd,
-                    uses - 1);
+                    uses - 1, userAuth);
         }
 
         /**
@@ -418,17 +472,24 @@ final class AndroidKeyStoreSecretKeys {
         }
 
         KeyInfo keyInfo(String alias) {
+            // Report the authentication policy honestly, but never as hardware-enforced: the
+            // Gesher software keystore records the policy and (for a validity window) checks
+            // it itself; it does not enforce it in secure hardware, and insideSecureHardware /
+            // userAuthenticationRequirementEnforcedBySecureHardware stay false (ADR 0099).
+            int validity = userAuth.required ? userAuth.validitySeconds : -1;
             return new KeyInfo(alias, false, origin, bits, start, originationEnd, consumptionEnd,
-                    purposes, paddings, signaturePaddings, digests, modes, false, -1, 0,
+                    purposes, paddings, signaturePaddings, digests, modes,
+                    userAuth.required, validity, userAuth.type,
                     false, false, false, false, false, false,
                     SECURITY_LEVEL_SOFTWARE, uses);
         }
 
         /**
          * The current layout: store format GKS4, with signature paddings; GKS5
-         * ({@code withUses}) adds the remaining usage count.
+         * ({@code withUses}) adds the remaining usage count; GKS6 ({@code withAuthPolicy})
+         * adds the user-authentication policy.
          */
-        void write(DataOutputStream out, boolean withUses) throws IOException {
+        void write(DataOutputStream out, boolean withUses, boolean withAuthPolicy) throws IOException {
             out.writeLong(id.getMostSignificantBits());
             out.writeLong(id.getLeastSignificantBits());
             out.writeInt(bits);
@@ -444,14 +505,15 @@ final class AndroidKeyStoreSecretKeys {
             writeDate(out, originationEnd);
             writeDate(out, consumptionEnd);
             if (withUses) out.writeInt(uses);
+            if (withAuthPolicy) userAuth.write(out);
         }
 
         /**
-         * {@code withSignaturePaddings}: GKS4 and GKS5; earlier formats stored symmetric keys
-         * only. {@code withUses}: GKS5.
+         * {@code withSignaturePaddings}: GKS4, GKS5 and GKS6; earlier formats stored symmetric
+         * keys only. {@code withUses}: GKS5 and GKS6. {@code withAuthPolicy}: GKS6.
          */
-        static Authorization read(DataInputStream in, boolean withSignaturePaddings, boolean withUses)
-                throws IOException {
+        static Authorization read(DataInputStream in, boolean withSignaturePaddings, boolean withUses,
+                boolean withAuthPolicy) throws IOException {
             UUID id = new UUID(in.readLong(), in.readLong());
             int bits = in.readInt(), origin = in.readInt(), purposes = in.readInt();
             String[] modes = readNames(in), paddings = readNames(in);
@@ -462,8 +524,9 @@ final class AndroidKeyStoreSecretKeys {
             Date start = readDate(in), originationEnd = readDate(in), consumptionEnd = readDate(in);
             int uses = withUses ? in.readInt() : UNRESTRICTED_USAGE_COUNT;
             if (uses != UNRESTRICTED_USAGE_COUNT && uses <= 0) throw new IOException("Invalid usage count");
+            UserAuth userAuth = withAuthPolicy ? UserAuth.read(in) : UserAuth.NONE;
             return new Authorization(id, bits, origin, purposes, modes, paddings, signatures, digests, mgf1,
-                    randomized, start, originationEnd, consumptionEnd, uses);
+                    randomized, start, originationEnd, consumptionEnd, uses, userAuth);
         }
 
         private static void writeNames(DataOutputStream out, String[] names) throws IOException {
