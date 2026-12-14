@@ -698,6 +698,78 @@ public final class AndroidKeyStoreContractTest {
         return false;
     }
 
+    /**
+     * ADR 0099: a key's user-authentication policy is persisted (store format GKS6), reported
+     * by KeyInfo honestly (never as hardware-enforced), and enforced at operation init for the
+     * time-based case (a fresh authentication within the validity window on a TPM-wrapped
+     * store). A per-operation policy (the single-prompt CryptoObject flow) is left to the app's
+     * own prompt. Creation refuses an authentication-bound key without a TPM, so the policy,
+     * its serialization and the use-time gate are exercised here at the unit level.
+     */
+    private static void userAuthenticationPolicy() throws Exception {
+        AndroidKeyStoreSecretKeys.Authorization base =
+                AndroidKeyStoreSecretKeys.legacy("AES", 256, java.util.UUID.randomUUID());
+        check(base != null && !base.userAuth.required, "a legacy key carries no authentication policy");
+
+        AndroidKeyStoreSecretKeys.Authorization timeBased = base.withStoredAuth(
+                new AndroidKeyStoreSecretKeys.Authorization.UserAuth(
+                        true, KeyProperties.AUTH_BIOMETRIC_STRONG, 30));
+        AndroidKeyStoreSecretKeys.Authorization perOp = base.withStoredAuth(
+                new AndroidKeyStoreSecretKeys.Authorization.UserAuth(
+                        true, KeyProperties.AUTH_BIOMETRIC_STRONG, -1));
+
+        KeyInfo info = timeBased.keyInfo("auth");
+        check(info.isUserAuthenticationRequired()
+                        && info.getUserAuthenticationType() == KeyProperties.AUTH_BIOMETRIC_STRONG
+                        && info.getUserAuthenticationValidityDurationSeconds() == 30
+                        && !info.isUserAuthenticationRequirementEnforcedBySecureHardware(),
+                "KeyInfo reports the authentication policy, not as hardware-enforced");
+
+        byte[] bytes = serializeAuthorization(timeBased);
+        AndroidKeyStoreSecretKeys.Authorization read = deserializeAuthorization(bytes);
+        check(read.userAuth.required && read.userAuth.type == KeyProperties.AUTH_BIOMETRIC_STRONG
+                        && read.userAuth.validitySeconds == 30,
+                "GKS6 round-trips the user-authentication policy");
+
+        try {
+            AuthGate.setHardwareBackedForTest(true);
+            AuthGate.setServiceForTest((u, a) -> AuthGate.NO_AUTHENTICATION);
+            perOp.requireAuthenticated("auth");   // per-operation: not gated by the keystore
+            base.requireAuthenticated("auth");    // no policy: not gated
+            rejects(android.security.keystore.UserNotAuthenticatedException.class,
+                    "a time-based key with no fresh authentication",
+                    () -> timeBased.requireAuthenticated("auth"));
+
+            AuthGate.setServiceForTest((u, a) -> android.os.SystemClock.elapsedRealtime());
+            AuthGate.setHardwareBackedForTest(false);
+            rejects(android.security.keystore.UserNotAuthenticatedException.class,
+                    "a time-based key on a store that is not TPM-wrapped",
+                    () -> timeBased.requireAuthenticated("auth"));
+
+            AuthGate.setHardwareBackedForTest(true);
+            timeBased.requireAuthenticated("auth");  // fresh authentication on a TPM-wrapped store
+        } finally {
+            AuthGate.resetForTest();
+        }
+    }
+
+    private static byte[] serializeAuthorization(AndroidKeyStoreSecretKeys.Authorization a)
+            throws Exception {
+        ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+        try (DataOutputStream out = new DataOutputStream(buffer)) {
+            a.write(out, true, true);
+        }
+        return buffer.toByteArray();
+    }
+
+    private static AndroidKeyStoreSecretKeys.Authorization deserializeAuthorization(byte[] bytes)
+            throws Exception {
+        try (java.io.DataInputStream in =
+                new java.io.DataInputStream(new java.io.ByteArrayInputStream(bytes))) {
+            return AndroidKeyStoreSecretKeys.Authorization.read(in, true, true, true);
+        }
+    }
+
     private static void unsupportedLegacyKey(File dir, File pkcs12) throws Exception {
         File file = new File(dir, "dsa/.gesher-keystore");
         Files.createDirectories(file.getParentFile().toPath());
@@ -1023,6 +1095,7 @@ public final class AndroidKeyStoreContractTest {
                 symmetricOperations();
                 usageCounts(dir);
                 userAuthentication(pkcs12);
+                userAuthenticationPolicy();
                 // The same keys and authorizations after a restart (a fresh read of the file).
                 AndroidKeyStore.Store.useFileForTesting(new File(dir, ".gesher-keystore"));
                 KeyInfo restarted = info(keyStore().getKey("rsa-sign", null));

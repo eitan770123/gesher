@@ -243,6 +243,7 @@ final class AndroidKeyStorePrivateKeys {
         }
         AndroidKeyStore.Entry entry = AndroidKeyStore.resolvePrivate(handle);
         entry.authorization.checkPurpose(purpose);
+        entry.authorization.requireAuthenticated(handle.alias);
         if (bits(entry.key) != entry.authorization.bits) {
             throw new InvalidKeyException("AndroidKeyStore key size does not match its authorization");
         }

@@ -12,6 +12,7 @@ import android.security.keystore.KeyProperties;
 import android.security.keystore.KeyProtection;
 import android.security.keystore.KeyStoreCryptoOperation;
 import android.security.keystore.UserAuthArgs;
+import android.security.keystore.UserNotAuthenticatedException;
 
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
@@ -471,6 +472,23 @@ final class AndroidKeyStoreSecretKeys {
             if (end != null && now.after(end)) throw new KeyExpiredException();
         }
 
+        /**
+         * The use-time authentication gate (ADR 0099), checked when an operation initializes.
+         * Only a time-based policy is enforced: a prior authentication of the required kind,
+         * still within the validity window, on a TPM-wrapped store (via {@link AuthGate}).
+         * A per-operation policy (validity {@code <= 0}, the single-prompt CryptoObject flow)
+         * cannot be gated by a software keystore once the key is released, so it is left to the
+         * app's own prompt and passes here; {@link #keyInfo} reports it as not hardware-enforced.
+         */
+        void requireAuthenticated(String alias) throws InvalidKeyException {
+            if (!userAuth.required || userAuth.validitySeconds <= 0) {
+                return;
+            }
+            if (!AuthGate.authorizesRelease(userAuth.type, userAuth.validitySeconds, alias)) {
+                throw new UserNotAuthenticatedException();
+            }
+        }
+
         KeyInfo keyInfo(String alias) {
             // Report the authentication policy honestly, but never as hardware-enforced: the
             // Gesher software keystore records the policy and (for a validity window) checks
@@ -699,6 +717,7 @@ final class AndroidKeyStoreSecretKeys {
             var entry = AndroidKeyStore.resolveSecret(this.key);
             var policy = entry.authorization;
             policy.checkPurpose(purpose);
+            policy.requireAuthenticated(this.key.alias);
             if (!contains(policy.modes, mode) || !contains(policy.paddings, padding)) {
                 throw new InvalidKeyException("Unauthorized AES block mode or padding");
             }
@@ -888,6 +907,7 @@ final class AndroidKeyStoreSecretKeys {
             StoredKey stored = storedKey(key, algorithm);
             var entry = AndroidKeyStore.resolveSecret(stored);
             entry.authorization.checkPurpose(PURPOSE_SIGN);
+            entry.authorization.requireAuthenticated(stored.alias);
             if (!contains(entry.authorization.digests, digest)) {
                 throw new InvalidKeyException("Unauthorized HMAC digest");
             }

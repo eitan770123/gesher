@@ -111,13 +111,16 @@ public final class AuthService extends IAuthService.Default {
     private static final int MANDATORY_BIOMETRIC_UNAVAILABLE_ERROR = 13;
 
     /**
-     * The fingerprint reader's strength (ADR 0098, ADR 0099 phase 2): Class 2
-     * (BIOMETRIC_WEAK) on a machine without a TPM, Class 3 (BIOMETRIC_STRONG) when the
-     * machine has one. The sensor is STRONG only when a match can release a
-     * hardware-bound key: phase 1 wraps the keystore's keys in the TPM, and phase 2
-     * releases an auth-bound key only with a fresh auth token. Without a TPM there is
-     * no hardware-bound key, so the sensor stays Class 2 and a request that needs
-     * STRONG finds it insufficient.
+     * The fingerprint reader's strength (ADR 0098, ADR 0099): Class 2 (BIOMETRIC_WEAK) on a
+     * machine without a TPM, Class 3 (BIOMETRIC_STRONG) when the machine has one. The sensor
+     * is STRONG only when a match can release a hardware-bound key: the keystore wraps its
+     * keys under the TPM-held master key, and the provider now enforces a key's authentication
+     * at operation init (AndroidKeyStore via AuthGate) — a time-based auth-bound key is
+     * released only with a fresh authentication within its validity window. A per-operation
+     * (single-prompt CryptoObject) key cannot be gated by a software keystore once released,
+     * so that flow is best-effort and keyInfo reports such keys as software, not
+     * hardware-enforced. Without a TPM there is no hardware-bound key, so the sensor stays
+     * Class 2 and a request that needs STRONG finds it insufficient.
      */
     private int fingerprintStrength() {
         return mHost.isTpmAvailable() ? Authenticators.BIOMETRIC_STRONG
