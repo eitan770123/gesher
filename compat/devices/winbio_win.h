@@ -62,7 +62,9 @@ int Next(Verification* v);
 // idempotent, never after Release.
 void Cancel(Verification* v);
 
-// After Next returned a result: closes the reader's session and frees `v`.
+// After Next returned a result: releases the caller and queues session closure.
+// Any outstanding WinBio completions retain the context until they return.
+// A failed close retains its uncertain context and disables new sessions until restart.
 void Release(Verification* v);
 
 }  // namespace gesher::devices::fingerprint
