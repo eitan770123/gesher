@@ -19,11 +19,14 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.math.BigInteger;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.security.InvalidAlgorithmParameterException;
 import java.security.InvalidKeyException;
@@ -62,6 +65,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.TimeZone;
 import javax.crypto.KeyGeneratorSpi;
 import javax.crypto.SecretKey;
@@ -288,16 +292,15 @@ public final class AndroidKeyStore extends Provider {
         }
 
         // ADR 0099: the unwrapped master key, or null when this machine cannot wrap
-        // keys. sMasterTried caches the answer for the process: a canceled Hello
-        // prompt leaves the keys unavailable until the process restarts.
+        // keys. sMasterTried caches native unwrap failures for the process. Native
+        // wrapping may operate without a Windows consent prompt (ADR 0099).
         private static javax.crypto.SecretKey sMasterKey;
         private static boolean sMasterTried;
-        // True once a GKSE file was read or written: the file is never written back
-        // unencrypted, even when the TPM key disappears.
+        // An envelope or persisted wrapping material requires protected storage.
+        // A missing key or ambiguous recovery state never permits a plain rewrite.
         private static boolean sWrapped;
-        // True when the last master-key computation found the TPM wrapping key
-        // definitively gone (WindowsKeyWrap.keyStatus() == NO_KEY): the GKSE file's
-        // payload can never be decrypted again.
+        // True when the wrapping key was not found under the current Windows identity.
+        // NO_KEY does not establish that another identity's persisted key is gone.
         private static boolean sWrappingKeyMissing;
 
         private static String packageName() {
@@ -312,83 +315,144 @@ public final class AndroidKeyStore extends Provider {
         /**
          * The TPM-wrapped master key, or null when this machine cannot wrap keys.
          * The wrapped key lives in {@link KeystoreWrap#WRAP_FILE} next to the store;
-         * when it is missing, a fresh master key is made and wrapped (which creates
-         * the app's TPM key). Unwrapping shows Windows' consent prompt once per process.
-         * When the wrap file exists but the TPM key itself is gone, the failure is
-         * recorded in {@code sWrappingKeyMissing} so the store can be reset instead
-         * of stranded.
+         * only a store writer holding the shared lock may initialize a fresh master
+         * key. Reads and hardware metadata never replace a missing master key.
+         * The native provider may unwrap without a Windows consent prompt; this
+         * protects stored bytes, not authentication of individual key operations.
+         * A missing TPM key is recorded in {@code sWrappingKeyMissing} to prevent
+         * rewriting the store without wrapping. The original files stay in place:
+         * another Windows identity may still be able to open the persisted key.
          */
-        private static synchronized javax.crypto.SecretKey masterKey(File dir, String pkg) {
+        private static javax.crypto.SecretKey masterKey(File dir, String pkg, boolean createIfMissing) {
+            return masterKey(dir, pkg, createIfMissing, Store::nativeWrapping);
+        }
+
+        /** The native wrapping boundary; there is no mutable process-wide test override. */
+        interface MasterKeyWrapping {
+            byte[] wrap(String pkg, byte[] plain);
+            byte[] unwrap(String pkg, byte[] wrapped);
+            int keyStatus(String pkg);
+        }
+
+        private static MasterKeyWrapping nativeWrapping() {
+            com.gesher.server.WindowsKeyWrap wrap = com.gesher.server.WindowsKeyWrap.create();
+            if (wrap == null) return null;
+            return new MasterKeyWrapping() {
+                @Override public byte[] wrap(String pkg, byte[] plain) { return wrap.wrap(pkg, plain); }
+                @Override public byte[] unwrap(String pkg, byte[] wrapped) { return wrap.unwrap(pkg, wrapped); }
+                @Override public int keyStatus(String pkg) { return wrap.keyStatus(pkg); }
+            };
+        }
+
+        // Production supplies nativeWrapping; an isolated fixture can exercise these
+        // same file decisions with a controlled native boundary. Creation requires
+        // the caller's process-shared store lock, as write() already holds it.
+        static synchronized javax.crypto.SecretKey masterKey(File dir, String pkg, boolean createIfMissing,
+                Supplier<MasterKeyWrapping> factory) {
             if (sMasterTried) return sMasterKey;
-            sMasterTried = true;
+            if (dir == null || pkg == null) return null;
             sWrappingKeyMissing = false;
             try {
-                return masterKeyOrNull(dir, pkg);
-            } catch (RuntimeException e) {
-                // Best effort by design: a TPM surprise must never break the store.
+                File wrapFile = new File(dir, KeystoreWrap.WRAP_FILE);
+                byte[] wrapped = readWrapFile(wrapFile);
+                if (wrapped != null) {
+                    sWrapped = true;
+                } else {
+                    // Do not cache an absent key on a metadata-only query: a later
+                    // writer may still upgrade an ordinary plaintext store.
+                    if (!createIfMissing) return null;
+                    if (sWrapped || exists(new File(wrapFile.getPath() + ".tmp"))
+                            || protectedOrUnknownStore(new File(dir, FILE))
+                            || protectedOrUnknownStore(new File(dir, FILE + ".tmp"))) {
+                        sWrapped = true;
+                        sMasterTried = true;
+                        log("a protected store or recovery file has no active wrapped master key; preserving it");
+                        return null;
+                    }
+                }
+                sMasterTried = true;
+                MasterKeyWrapping wrap = factory.get();
+                if (wrap == null) {
+                    log("no TPM wrapping key: the natives are not in this runtime");
+                    return null;
+                }
+                if (wrapped == null) {
+                    javax.crypto.SecretKey fresh = KeystoreWrap.newMasterKey();
+                    byte[] w = wrap.wrap(pkg, fresh.getEncoded());
+                    if (w == null) {
+                        log("cannot wrap a new master key: the keys stay unencrypted");
+                        return null;
+                    }
+                    // A failed publication can leave recovery material. Do not
+                    // fall back to plaintext after beginning its publication.
+                    sWrapped = true;
+                    if (!writeWrapFile(wrapFile, w)) return null;
+                    sMasterKey = fresh;
+                    return sMasterKey;
+                }
+                byte[] raw = wrap.unwrap(pkg, wrapped);
+                if (raw == null || raw.length != KeystoreWrap.MASTER_KEY_BYTES) {
+                    log("cannot unwrap the master key: the stored keys are not used");
+                    if (raw == null
+                            && wrap.keyStatus(pkg) == com.gesher.server.WindowsKeyWrap.NO_KEY) {
+                        sWrappingKeyMissing = true;
+                        log("the TPM wrapping key for " + pkg
+                                + " is unavailable to this Windows identity; preserving the store");
+                    }
+                    return null;
+                }
+                sMasterKey = KeystoreWrap.masterKeyFromBytes(raw);
+                return sMasterKey;
+            } catch (IOException | RuntimeException e) {
+                // An unreadable sidecar or uncertain publication must not authorize
+                // replacing protected material or writing a plaintext store.
+                sMasterTried = true;
+                sWrapped = true;
                 log("cannot get the master key: " + e);
                 return null;
             }
         }
 
-        private static javax.crypto.SecretKey masterKeyOrNull(File dir, String pkg) {
-            if (dir == null || pkg == null) return null;
-            com.gesher.server.WindowsKeyWrap wrap = com.gesher.server.WindowsKeyWrap.create();
-            if (wrap == null) {
-                log("no TPM wrapping key: the natives are not in this runtime");
-                return null;
+        private static boolean exists(File file) throws IOException {
+            try {
+                Files.readAttributes(file.toPath(), BasicFileAttributes.class);
+                return true;
+            } catch (NoSuchFileException absent) {
+                return false;
             }
-            File wrapFile = new File(dir, KeystoreWrap.WRAP_FILE);
-            byte[] wrapped = readWrapFile(wrapFile);
-            if (wrapped == null && wrapFile.exists()) return null;  // unreadable wrap file
-            if (wrapped == null) {
-                javax.crypto.SecretKey fresh = KeystoreWrap.newMasterKey();
-                byte[] w = wrap.wrap(pkg, fresh.getEncoded());
-                if (w == null) {
-                    log("cannot wrap a new master key: the keys stay unencrypted");
-                    return null;
-                }
-                if (!writeWrapFile(wrapFile, w)) return null;
-                sMasterKey = fresh;
-                return sMasterKey;
-            }
-            byte[] raw = wrap.unwrap(pkg, wrapped);
-            if (raw == null || raw.length != KeystoreWrap.MASTER_KEY_BYTES) {
-                log("cannot unwrap the master key: the stored keys are not used");
-                if (raw == null
-                        && wrap.keyStatus(pkg) == com.gesher.server.WindowsKeyWrap.NO_KEY) {
-                    // The TPM key itself is gone (not a transient failure): the stored
-                    // keys cannot be recovered. The caller resets the orphaned store.
-                    sWrappingKeyMissing = true;
-                    log("the TPM wrapping key for " + pkg
-                            + " is gone: the stored keys cannot be recovered");
-                }
-                return null;
-            }
-            sMasterKey = KeystoreWrap.masterKeyFromBytes(raw);
-            return sMasterKey;
         }
 
-        private static byte[] readWrapFile(File f) {
-            if (!f.exists()) return null;
+        private static boolean protectedOrUnknownStore(File file) throws IOException {
+            try (DataInputStream in = new DataInputStream(Files.newInputStream(file.toPath()))) {
+                int magic = in.readInt();
+                return magic != LEGACY_MAGIC && magic != AUTH_MAGIC && magic != REVISION_MAGIC
+                        && magic != MAGIC && magic != USES_MAGIC;
+            } catch (NoSuchFileException absent) {
+                return false;
+            }
+        }
+
+        private static byte[] readWrapFile(File f) throws IOException {
             try {
                 return KeystoreWrap.decodeWrapFile(Files.readAllBytes(f.toPath()));
-            } catch (IOException e) {
-                log("cannot read " + f + ": " + e);
+            } catch (NoSuchFileException absent) {
                 return null;
             }
         }
 
+        /** Called by the initializing writer under the process-shared store lock. */
         private static boolean writeWrapFile(File f, byte[] wrapped) {
-            File tmp = new File(f.getPath() + ".tmp");
+            Path tmp = new File(f.getPath() + ".tmp").toPath();
             try {
-                Files.write(tmp.toPath(), KeystoreWrap.encodeWrapFile(wrapped));
-                try {
-                    Files.move(tmp.toPath(), f.toPath(), StandardCopyOption.REPLACE_EXISTING);
-                } catch (IOException | RuntimeException e) {
-                    if (!f.delete() && f.exists()) throw e;
-                    if (!tmp.renameTo(f)) throw new IOException("cannot rename " + tmp);
+                ByteBuffer bytes = ByteBuffer.wrap(KeystoreWrap.encodeWrapFile(wrapped));
+                try (FileChannel channel = FileChannel.open(tmp,
+                        StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+                    while (bytes.hasRemaining()) channel.write(bytes);
+                    channel.force(true);
                 }
+                // No replacement or delete fallback: another persisted candidate
+                // must survive even when publication fails. Keep our temporary too.
+                Files.move(tmp, f.toPath());
                 return true;
             } catch (IOException e) {
                 log("cannot write " + f + ": " + e);
@@ -398,8 +462,12 @@ public final class AndroidKeyStore extends Provider {
 
         /** Whether this process's store is TPM-wrapped: the master key was unwrapped. */
         static synchronized boolean isHardwareBacked() {
-            File f = file();
-            if (f != null) masterKey(f.getParentFile(), packageName());
+            return isHardwareBacked(file(), packageName(), Store::nativeWrapping);
+        }
+
+        static synchronized boolean isHardwareBacked(File file, String pkg,
+                Supplier<MasterKeyWrapping> factory) {
+            if (file != null) masterKey(file.getParentFile(), pkg, false, factory);
             return sMasterKey != null;
         }
 
@@ -412,7 +480,7 @@ public final class AndroidKeyStore extends Provider {
          */
         private static byte[] wrapForWrite(byte[] blob, File file) {
             File dir = file != null ? file.getParentFile() : null;
-            javax.crypto.SecretKey master = masterKey(dir, packageName());
+            javax.crypto.SecretKey master = masterKey(dir, packageName(), true);
             if (master != null) {
                 try {
                     byte[] env = KeystoreWrap.encrypt(blob, master);
@@ -433,9 +501,7 @@ public final class AndroidKeyStore extends Provider {
         /**
          * The store bytes of a file read from disk: a GKSE file decrypted with the master
          * key, or the bytes unchanged when they are a plain store. Null when a GKSE envelope
-         * could not be unwrapped; the caller then distinguishes a definitive orphan
-         * ({@code sWrappingKeyMissing}, to reset) from a recoverable failure (to preserve
-         * the files and fail the load).
+         * could not be unwrapped; the caller preserves the files and fails the load.
          */
         private static byte[] unwrapForRead(byte[] bytes, File file)
                 throws java.security.GeneralSecurityException {
@@ -445,35 +511,9 @@ public final class AndroidKeyStore extends Provider {
             if (!KeystoreWrap.isEnvelope(magic)) return bytes;
             sWrapped = true;
             File dir = file != null ? file.getParentFile() : null;
-            javax.crypto.SecretKey master = masterKey(dir, packageName());
+            javax.crypto.SecretKey master = masterKey(dir, packageName(), false);
             if (master == null) return null;
             return KeystoreWrap.decrypt(bytes, master);
-        }
-
-        /**
-         * Deletes an orphaned GKSE store whose TPM wrapping key is gone: the keys it holds
-         * are already unreadable, so deleting loses nothing recoverable. The statics are
-         * reset so the next write makes a fresh master key and a fresh GKSE file.
-         */
-        private static void resetOrphanedStore(File storeFile) {
-            File dir = storeFile != null ? storeFile.getParentFile() : null;
-            File wrapFile = dir != null ? new File(dir, KeystoreWrap.WRAP_FILE) : null;
-            log("the TPM wrapping key is gone: resetting the orphaned store " + storeFile
-                    + " (its keys cannot be recovered)");
-            if (wrapFile != null) deleteQuietly(wrapFile);
-            if (storeFile != null) deleteQuietly(storeFile);
-            sWrapped = false;
-            sMasterTried = false;
-            sMasterKey = null;
-            sWrappingKeyMissing = false;
-        }
-
-        private static void deleteQuietly(File f) {
-            try {
-                if (Files.deleteIfExists(f.toPath())) log("deleted orphaned " + f);
-            } catch (IOException | RuntimeException e) {
-                log("cannot delete orphaned " + f + ": " + e);
-            }
         }
 
         private static void sync() throws KeyStoreException {
@@ -530,7 +570,7 @@ public final class AndroidKeyStore extends Provider {
             if (read.revision() == null && read.entries().isEmpty() && !file.exists()
                     && new File(file.getAbsoluteFile().getParentFile(), FILE + ".tmp").exists()) {
                 // No store, but format GKS1's temporary: its writer died between deleting the
-                // store and renaming the new version in. The sweep under the lock adopts it.
+                // store and renaming the new version in. The update under the lock adopts it.
                 return update(file, entries -> false);
             }
             if (read.current()) return read;
@@ -666,14 +706,16 @@ public final class AndroidKeyStore extends Provider {
             File lock = new File(file.getPath() + ".lock");
             try (FileOutputStream stream = new FileOutputStream(lock, true);
                     FileLock ignored = stream.getChannel().lock()) {
-                // No writer is publishing while this process holds the lock: a temporary
-                // file left here is from a writer that died before publishing it.
-                sweepAbandonedTemporaries(file);
                 // Reload while holding the process-shared lock. The other writer may
-                // have changed entries since this process last read the store.
+                // have changed entries since this process last read the store. An
+                // unavailable wrapping key must leave recovery files untouched too.
                 Snapshot current;
                 try {
+                    adoptLegacyTemporary(file);
                     current = read(file, null);
+                    // Only clean up after the active or newly adopted store was read.
+                    // An adopted GKSE envelope may still need its original wrapping key.
+                    sweepAbandonedTemporaries(file);
                 } catch (UnreadableStore unreadable) {
                     quarantine(file, unreadable);
                     current = empty();
@@ -709,27 +751,31 @@ public final class AndroidKeyStore extends Provider {
                     + "; continuing with an empty key store", reason);
         }
 
+        /** Called under the lock, before reading or deleting any recovery temporary. */
+        private static void adoptLegacyTemporary(File file) throws IOException {
+            File legacy = new File(file.getAbsoluteFile().getParentFile(), FILE + ".tmp");
+            if (file.exists() || !legacy.exists()) return;
+            // The old writer deleted the active store before renaming its temporary.
+            // Preserve those bytes as the active store, then let read() establish whether
+            // they are usable before any abandoned temporary may be removed.
+            Files.move(legacy.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE);
+            android.util.Log.w("AndroidKeyStore", "Adopted " + legacy
+                    + ", left by a format GKS1 writer before it renamed it");
+        }
+
         /**
-         * Called with the lock held. This code's temporaries are only ever renamed over the
-         * store, so one left behind is removed. Format GKS1's writer deleted the store before
-         * renaming its temporary: a store missing next to that temporary means the
-         * temporary is the newest version, which is adopted; otherwise it is kept under an
-         * abandoned name. Its bytes are never deleted.
+         * Called with the lock held after reading the active store successfully. This
+         * code's temporaries are only renamed over the store, so an abandoned one is
+         * removed. A remaining legacy temporary is kept under an abandoned name.
          */
         private static void sweepAbandonedTemporaries(File file) {
             File legacy = new File(file.getAbsoluteFile().getParentFile(), FILE + ".tmp");
             if (legacy.exists()) {
                 try {
-                    if (!file.exists()) {
-                        Files.move(legacy.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE);
-                        android.util.Log.w("AndroidKeyStore", "Adopted " + legacy
-                                + ", left by a format GKS1 writer before it renamed it");
-                    } else {
-                        Path kept = legacy.toPath().resolveSibling(FILE + ".abandoned-"
-                                + System.currentTimeMillis() + "-" + UUID.randomUUID());
-                        Files.move(legacy.toPath(), kept, StandardCopyOption.ATOMIC_MOVE);
-                        android.util.Log.w("AndroidKeyStore", "Kept " + legacy + " as " + kept);
-                    }
+                    Path kept = legacy.toPath().resolveSibling(FILE + ".abandoned-"
+                            + System.currentTimeMillis() + "-" + UUID.randomUUID());
+                    Files.move(legacy.toPath(), kept, StandardCopyOption.ATOMIC_MOVE);
+                    android.util.Log.w("AndroidKeyStore", "Kept " + legacy + " as " + kept);
                 } catch (IOException failure) {
                     android.util.Log.w("AndroidKeyStore", "Cannot move " + legacy, failure);
                 }
@@ -776,17 +822,10 @@ public final class AndroidKeyStore extends Provider {
             }
             if (store == null) {
                 java.util.Arrays.fill(bytes, (byte) 0);
-                if (sWrappingKeyMissing) {
-                    // Definitive: the TPM wrapping key is gone (NO_KEY), so the keys this
-                    // envelope holds are unrecoverable. Reset the orphaned store so the next
-                    // write starts fresh.
-                    resetOrphanedStore(f);
-                    return empty();
-                }
-                // Recoverable or unclassified: missing natives, an unreadable wrap file, a
-                // canceled prompt or a transient TPM error. The keys may still be recoverable
-                // on a later attempt (a new process re-reads the files), so preserve the store
-                // and the wrap file and fail this load instead of deleting them. This is an
+                // Missing natives, an unreadable wrap file, a canceled prompt, a TPM error,
+                // or NO_KEY under the current Windows identity do not establish that the
+                // original key is lost. Preserve the store and wrap file for a later attempt
+                // under the original identity, and fail this load. This is an
                 // I/O failure, not malformed store content: UnreadableStore would make load()
                 // and update() quarantine the otherwise valid envelope and start an empty store.
                 throw new IOException(
