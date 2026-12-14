@@ -15,11 +15,32 @@ refuse nonzero `operationId` requests without opening a verifier. TPM presence
 does not promote the fingerprint reader to `BIOMETRIC_STRONG`, including in
 legacy success callbacks or recorded authentication times.
 
+The wrapping bridge requests a Windows key UI policy, but accepts a provider
+that returns `NTE_NOT_SUPPORTED` for that policy. Such a provider can unwrap
+without a consent window. Neither a Hello prompt nor authentication for each
+Android key operation is guaranteed by wrapping; the earlier UI-policy claims
+below do not establish either property.
+
 The phase-2 descriptions and later CryptoObject amendment below are historical
 design notes, not implemented security guarantees. They are superseded by this
 boundary until a reviewed implementation can enforce each key operation. Host
 contract tests validate refusal; they do not establish WinBio hardware quality,
 Windows cancellation behavior or a hardware-backed authorization protocol.
+
+The implemented envelope is `GKSE`, outside the serialized store's `GKS1` through
+`GKS5` formats; its wrapped master key is stored separately as `GKW1`. The early
+`GKS2` envelope name below is historical. An unavailable unwrap, including a
+`NO_KEY` result under the current Windows identity, preserves the store, wrapped
+master key and recovery files. It never automatically resets them or rewrites
+the encrypted store as plaintext.
+
+Loading or querying hardware metadata never creates a replacement master key.
+Only a writer holding the shared store lock may initialize wrapping for an
+ordinary plaintext or new store, after ruling out protected or ambiguous
+existing data and a wrapping recovery temporary. Publishing a new `GKW1` uses
+exclusive temporary creation, flushes the bytes, and refuses to replace any
+active candidate. A missing active sidecar therefore cannot overwrite the
+only surviving `.gesher-keystore.wrap.tmp` during a read.
 
 ## Problem
 
@@ -44,13 +65,11 @@ master key that only the TPM can unwrap.
    Provider (the TPM) and creates `Gesher-KeyWrap-<package>` with
    `NCryptCreatePersistedKey`, decrypt-only, never exportable
    (`NCRYPT_EXPORT_POLICY_PROPERTY` 0). The private part never leaves the
-   TPM. The key carries `NCRYPT_UI_POLICY_PROPERTY` with
-   `NCRYPT_UI_PROTECT_KEY_FLAG`, so **every unwrap shows Windows' own
-   consent prompt** (Hello PIN / fingerprint / face) — that prompt is the
-   binding between the user authenticating and the key being released.
-   The UI policy is set after finalizing (creation shows no prompt) and
-   read back; a policy that did not stick is a clean failure, never a
-   silent loss of the Hello binding.
+   TPM. The bridge requests `NCRYPT_UI_POLICY_PROPERTY` with
+   `NCRYPT_UI_PROTECT_KEY_FLAG` after finalizing and reads it back when
+   supported. `NTE_NOT_SUPPORTED` is accepted, so wrapping provides no
+   guarantee of a consent prompt or a Hello binding. Other policy-setting
+   failures are returned to the caller.
 2. **The Platform Crypto Provider, not the Passport KSP / KeyCredentialManager.**
    The Passport KSP holds Windows Hello keys behind WinRT async APIs
    (`KeyCredentialManager`, ADR 0091's research); the Platform Crypto
@@ -83,8 +102,8 @@ master key that only the TPM can unwrap.
 7. **No strength claim changes.** This phase protects keys at rest. It
    does not make the fingerprint STRONG: `AuthService` still answers
    Class 2, `operationId` requests are still refused, and
-   `setUserAuthenticationRequired` is still not enforced. Those are phase 2
-   (below). Claiming STRONG now would be the same lie phase 0 removed.
+   authentication-required keys are refused at generation and import. The
+   phase-2 design below does not implement per-operation authorization.
 
 ## Phase 2: auth tokens (superseded design)
 
@@ -201,43 +220,39 @@ sentence "`AndroidKeyStore` enforces `setUserAuthenticationRequired`
 through `AuthGate`" is now stale and should be corrected with the same
 wording when that ADR is next touched.
 
-## Orphaned-store reset (2026-12-06)
+## Missing wrapping keys: preserve the store (2026-12-14)
 
 Seen on a real machine (Discount, 2026-12-06): the TPM wrapping key
-`Gesher-KeyWrap-com.ideomobile.discount` was gone — the wrap had succeeded
+`Gesher-KeyWrap-com.ideomobile.discount` was reported missing — the wrap had succeeded
 at 03:59:53 and the key was missing at 13:08, with no Gesher call that
 could have deleted it — while the GKS2 store file and the wrap file were
 still on disk. The store then failed every load (`unwrap failed: status 2`,
 `NTE_BAD_KEYSET`) and refused every write ("the TPM key is unavailable"),
-so the app could never store a key again: stranded forever, with no
-recovery path.
+so the app could not store another key. The 2026-12-06 implementation
+responded to `NO_KEY` by deleting the store and wrap file and starting empty.
+That reset is removed: key lookup is scoped to the current Windows identity,
+and a missing key under that identity does not prove that the original key is
+unrecoverable.
 
-The store now self-heals, but only on the one failure that proves the keys
-are already unrecoverable: the GKS2 payload cannot be unwrapped **and**
-`WindowsKeyWrap.keyStatus()` answers `NO_KEY` (the provider opens, the key
-by that name does not exist). Then, at load, the orphaned wrap file and the
-GKS2 store file are deleted and the store loads empty; the next write
-creates a fresh master key and a fresh GKS2 file. What is lost: the stored
-keys — they were already unreadable, deleting the files loses nothing that
-could be recovered. What survives: everything else (the app's data, its
-other files); the next Touch enable stores a fresh key and works.
+An unavailable master key now fails the load as an I/O error, preserving both
+files without quarantining them. Writes and alias deletion fail while the
+master key is unavailable. The process-shared writer lock still protects the
+read and publication, but recovery-file cleanup runs only after the current
+store was read successfully. A later successful unwrap can recover the
+original entries and resume ordinary updates. No automatic identity migration
+or key-recovery protocol is introduced here.
 
-What does **not** reset: any other unwrap failure — a canceled Hello
-prompt, a transient TPM error, a provider that does not open, a key that
-exists but is not hardware-backed, a corrupt wrap file or a decrypt
-failure. Those keep failing closed with the file intact, exactly as
-before, because the keys may still be recoverable. And a write still
-refuses to fall back to GKS1 when the last computation found the key
-missing, so a reset that could not delete its files never silently drops
-the hardware protection.
+The same preservation applies to canceled consent, transient provider errors,
+an unavailable provider and unreadable wrap files. A store previously read as
+`GKSE` is never silently rewritten without wrapping.
 
 A second, different failure appeared the same day on a fresh Discount
 install (2026-12-06, 13:23–13:24): the wrap **succeeded** (a new TPM key
 was created), but the unwrap one minute later failed with
 `NCryptDecrypt failed: 0x80280084` (`TPM_20_E_VALUE` — the TPM's OAEP
 padding/size check), status 5. The key was found this time — no `kNoKey` —
-so the orphaned-store reset deliberately does **not** trigger on it, and
-no unwrap has ever succeeded on this machine. The keywrap layer now logs
+and the historical reset did not trigger. No successful unwrap was reported
+on that machine. The keywrap layer logs
 what is needed to tell the causes apart: at wrap time the wrapped blob's
 length and the SHA-256 of the exported public key; at unwrap time the
 incoming blob's length and the same public-key hash, so the two keys can
@@ -262,8 +277,8 @@ strength and the reader state were, and what the answer was.
 `compat/devices/keywrap_jni.cc`): `status()` (provider opens: a TPM is
 present; creates nothing, never prompts), `wrap(packageName, plain)`,
 `unwrap(packageName, wrapped)`, `keyStatus(packageName)` (the wrapping key's
-status, without creating it and without prompting — the orphaned-store
-reset's trigger, 2026-12-06). Public, because the provider runs in app
+status under the current Windows identity, without creating it or prompting;
+its answer never authorizes deletion of the store). Public, because the provider runs in app
 processes, in another package. Registered by `register_gesher_devices`
 (`devices_jni.cc`), so every process has the natives. `ncrypt.dll` is
 loaded at run time (the winbio pattern); llvm-mingw's `ncrypt.h` was
@@ -282,68 +297,52 @@ toolchain's header version.
   software provider, because `getKey` is the release point and there is
   no use-time hook. True operation binding, and externally verifiable
   attestation, need phase 3.
-- **No recovery of the keys.** If the TPM key is deleted (or the machine is
-  replaced), the wrapped master key is unrecoverable and the stored keys
-  are lost. That is the point of hardware binding, and it must be told to
-  the user before the first GKS2 write on a real machine. What the
-  orphaned-store reset (2026-12-06) adds is recovery of the *store*: when
-  the key is definitively gone, the unreadable files are deleted and the
-  store restarts empty, so the app can store fresh keys again instead of
-  staying stranded forever.
+- **No automatic recovery of a lost wrapping key.** If the original TPM key
+  is permanently deleted or its machine is unavailable, this implementation
+  cannot reconstruct it. A failed lookup under a different identity does not
+  establish permanent loss. The original files remain intact, writes fail,
+  and a later successful unwrap can restore access. The protected-runtime
+  `GKP1` migration on `main` needs separate, coordinated integration before
+  this branch's `GKSE` data can cross that identity boundary.
 
 ## Verification
 
-- `tests/biometrics/keywrap_windows_test.cc` (MSVC `cl`, CI): key-name
-  sanitizing; `ncrypt.dll` loads; without a TPM every operation answers
-  `kNoProvider` and nothing is created; with a TPM a scratch key wraps
-  and unwraps 32 bytes, refuses 191 bytes, garbage does not unwrap,
-  `EnsureKey` is idempotent, delete works.
-- `tools/test_key_wrap_contracts.py` (host JVM, CI): the GKS2 format,
-  tamper behavior, the wrap-file codec, master-key generation.
-- Phase 2: `tools/test_keystore_auth_tokens.py` (host JVM, CI, in
-  `artifact-preflight` next to `test_auth_service_contracts.py`): the
-  spec's requirement being recorded, getKey/getEntry releasing an
-  auth-required key without a token (AOSP parity, release-time correction
-  2026-12-06), `AuthGate`'s own logic tested directly (the two gates —
-  TPM-wrapped store, fresh token — the validity window and per-use
-  consumption), KeyProtection imports, key pairs, and the auth table's
-  persistence, legacy files and corrupt tables. `tests/biometrics/AuthServiceContracts.java.in` gained
-  the `tokens()` tests: Class 2 without a TPM, STRONG with one,
-  `operationId` refused without a token and approved with one, the same
-  rule for the credential path.
-- Must still be verified on a real machine with a TPM: the consent prompt
-  appears on unwrap (and only there), the key is really hardware-backed
-  (the impl-type check), a clean reinstall migrates GKS1 → GKS2, and a
-  canceled prompt leaves the keys in memory without writing GKS1 back.
-  And for the orphaned-store reset (2026-12-06): with a GKS2 store on disk,
-  delete the app's TPM wrapping key (the native `DeleteKey`, test-only) and
-  relaunch the app — the store must reset to empty, the next stored key
-  must write a fresh GKS2, and no GKS1 fallback may appear; a canceled
-  prompt or a disabled TPM must still fail closed with the file intact.
-  And for phase 2: a real fingerprint match approves a CryptoObject
-  `operationId`, a canceled prompt does not, and Bit offers the fingerprint
-  only when the TPM path is live. (Before the 2026-12-06 correction this
-  paragraph also said a fingerprint match "releases an auth-bound key" —
-  release is no longer gated, so that is no longer the check.)
+- `tests/biometrics/keywrap_windows_test.cc` exercises the native Windows
+  boundary: key names, loading `ncrypt.dll`, provider availability and refusal
+  without a TPM. Its scratch-key round trip runs only when a TPM is actually
+  available; a skipped round trip is not evidence of successful hardware use.
+- `tools/test_android_keystore.py` runs the production store's contracts in
+  `tests/keystore/com/gesher/app/AndroidKeyStoreContractTest.java`, including
+  real serialization, AES-GCM envelopes, read/write failures, exact preservation
+  of the store, wrap and recovery files, and recovery after a later successful
+  unwrap. Native unwrap outcomes are supplied at the host-test boundary;
+  these tests do not perform a Windows identity transition or use a TPM.
+- `tools/test_auth_service_contracts.py` validates the production Java services
+  with platform-boundary doubles. Nonzero CryptoObject operation IDs remain
+  refused, and TPM availability does not promote the reader to STRONG.
+- `tests/biometrics/winbio_timer_windows_test.cc` and
+  `tests/biometrics/winbio_lifecycle_windows_test.cc` exercise the production
+  native prompt and operation ownership on Windows with controlled WinBio
+  results. They do not establish actual reader quality or a successful
+  hardware fingerprint match.
+- A real TPM and the original Windows identity are still required to validate
+  hardware wrapping, consent behavior and subsequent unwrap. An unavailable
+  provider or a different identity must preserve the stored bytes. Integration
+  with `main`'s protected-runtime identity and `GKP1` store requires its own
+  migration validation; the host fixtures do not establish that compatibility.
 
 ## Consequences
 
-- On a machine with a TPM and Windows Hello set up, an app's keys at rest
-  are encrypted under a TPM-held key, released only after the user
-  confirms with Hello. On a machine without a TPM, nothing changes.
-- The first unwrap in a process prompts the user once; a canceled prompt
-  means the app's keys are unavailable until the process restarts.
-- Phase 2: on a machine with a TPM, the fingerprint is reported
-  `BIOMETRIC_STRONG`. An auth-bound key is released at `getKey`/`getEntry`
-  without a token, like AOSP (release-time correction 2026-12-06); the
-  requirement is recorded and enforced at CryptoObject time
-  (`AuthService.start`, fresh operation token) and, per use, in phase 3.
-  Without a TPM the sensor stays Class 2. An auth-bound key made on a TPM
-  machine is not usable on a machine without one, and a key made before
-  phase 2 carries no requirement and keeps working as before.
-- `docs/system-features.md`: the hardware-keystore row now says the keys
-  at rest are TPM-wrapped when a TPM is present; a TPM-backed KeyMint
-  would still be needed for attestation.
+- A supported TPM provider can protect the serialized software keys at rest.
+  The unwrapped master is cached in the app process; neither it nor the
+  individual software key operations become hardware-bound authentication.
+- Consent UI depends on the provider. A canceled or unavailable unwrap leaves
+  the original store and recovery bytes intact, and fails the current load.
+- The fingerprint remains Class 2 regardless of TPM presence. Auth-bound keys
+  and nonzero operation IDs remain unsupported and are refused.
+- The protected-runtime `GKP1` storage and Windows identity in current `main`
+  still require a coordinated migration. This branch's storage format cannot
+  be substituted for those protections by resolving merge markers alone.
 
 ## Amendment 2026-12-07: CryptoObject prompts run, keystore operations exist
 
