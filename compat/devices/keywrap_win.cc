@@ -4,10 +4,11 @@
 // from ncrypt.dll at run time (the winbio pattern), so dalvikvm starts on
 // machines without it. The Platform Crypto Provider is the TPM: a persisted
 // RSA-2048 key whose private part never leaves the TPM. Wrap (encrypt) uses
-// the public part and is silent; unwrap (decrypt) shows Windows' consent
-// prompt on every use, because the key carries NCRYPT_UI_PROTECT_KEY_FLAG.
-// No software fallback anywhere: if the provider does not open, there is no
-// TPM key to use, and the caller keeps the unencrypted GKS1 keystore.
+// the public part and is silent. The requested UI policy is best effort:
+// providers without support can unwrap without a consent prompt. This is
+// storage protection, not a Hello or per-operation authorization protocol.
+// There is no software-provider fallback; callers preserve existing wrapped
+// bytes when the TPM key is unavailable.
 
 #include "keywrap_win.h"
 
@@ -201,14 +202,10 @@ bool SetDword(const Api* api, NCRYPT_KEY_HANDLE key, LPCWSTR property, DWORD val
   return true;
 }
 
-// The UI policy the key carries: Windows asks for Hello on every use.
-// Set after finalizing, so creating the key shows no prompt; read back,
-// because a policy that did not stick would silently drop the Hello binding.
-// Best-effort: the Platform Crypto Provider does not support UI Policy
-// (NCryptSetProperty returns NTE_NOT_SUPPORTED on TPM keys), so that result
-// means "no Windows consent window" and the key is still usable. The Hello
-// binding is still enforced by AuthGate, which requires a fresh fingerprint
-// or credential token before the keystore releases any key.
+// Request a UI policy after finalizing and verify it when supported.
+// NTE_NOT_SUPPORTED means no consent window is guaranteed; it does not
+// prevent storage wrapping. There is no per-operation authentication binding
+// here, and authentication-required Android keys are refused by the provider.
 bool SetUiPolicy(const Api* api, NCRYPT_KEY_HANDLE key, HRESULT* hr) {
   UiPolicy policy = {};
   policy.dwVersion = 1;
@@ -216,15 +213,14 @@ bool SetUiPolicy(const Api* api, NCRYPT_KEY_HANDLE key, HRESULT* hr) {
   policy.pszCreationTitle = L"Gesher";
   policy.pszFriendlyName = L"Gesher keystore wrap key";
   policy.pszDescription =
-      L"Protects this app's Android Keystore keys. Windows asks for your sign-in "
-      L"each time the key is used.";
+      L"Protects this app's Android Keystore bytes at rest.";
   SECURITY_STATUS status = api->SetProperty(
       key, L"UI Policy", reinterpret_cast<PBYTE>(&policy), static_cast<DWORD>(sizeof(policy)), 0);
   if (status == static_cast<SECURITY_STATUS>(kNotSupported)) {
     fprintf(stderr,
             "gesher keywrap: UI Policy is not supported by this provider; "
-            "continuing without a Windows consent window (AuthGate still "
-            "requires fresh authentication)\n");
+            "continuing with storage protection only, without a guaranteed "
+            "consent window or per-operation authentication\n");
     return true;
   }
   if (status != ERROR_SUCCESS) {
