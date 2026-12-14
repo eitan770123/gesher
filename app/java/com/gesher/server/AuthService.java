@@ -125,6 +125,8 @@ public final class AuthService extends IAuthService.Default {
     }
     /** AOSP's fingerprint timed lockout (LockoutFrameworkImpl): 30 s after it is hit. */
     static final long LOCKOUT_MS = 30_000;
+    /** Failed matches that trigger the timed lockout (AOSP's fingerprint threshold). */
+    static final int MAX_FAILED_ATTEMPTS = 5;
 
     private final Host mHost;
     private final WindowsHelloBackend mBackend;  // null: no Windows Hello natives
@@ -133,6 +135,7 @@ public final class AuthService extends IAuthService.Default {
     private long mNextRequestId = 1;  // guarded by mLock
     private Session mSession;         // guarded by mLock: the prompt being shown
     private long mLockoutUntil;       // guarded by mLock: now(), 0 = none
+    private int mReaderFailedAttempts;  // guarded by mLock: across requests and both APIs
     /** One recorded authentication: who confirmed, when, and what it satisfies. */
     private static final class AuthToken {
         final long id;
@@ -572,6 +575,7 @@ public final class AuthService extends IAuthService.Default {
         synchronized (mLock) {
             if (mSession != session || !session.fingerprint) return;
         }
+        recordReaderFailedAttempt();
         try {
             session.receiver.onAuthenticationFailed();
         } catch (RemoteException e) {
@@ -586,12 +590,12 @@ public final class AuthService extends IAuthService.Default {
             if (mSession != session || !session.fingerprint) return;  // ended or switched
             if (result == WindowsFingerprintBackend.VERIFIED) {
                 mLockoutUntil = 0;
+                mReaderFailedAttempts = 0;
                 mLastFingerprintToken = new AuthToken(mNextTokenId++, session.userId,
                         session.fingerprintRequest.packageName, fingerprintStrength(), now());
             }
             if (result == WindowsFingerprintBackend.LOCKOUT) {
-                long until = now() + LOCKOUT_MS;
-                mLockoutUntil = until == 0 ? 1 : until;
+                lockOutLocked();
             }
             if (toCredential) {
                 session.fingerprint = false;
@@ -642,7 +646,54 @@ public final class AuthService extends IAuthService.Default {
 
     private boolean lockedOut() {
         synchronized (mLock) {
-            return mLockoutUntil != 0 && now() - mLockoutUntil < 0;
+            return lockedOutLocked();
+        }
+    }
+
+    private boolean lockedOutLocked() {
+        return mLockoutUntil != 0 && now() - mLockoutUntil < 0;
+    }
+
+    private void lockOutLocked() {
+        long until = now() + LOCKOUT_MS;
+        mLockoutUntil = until == 0 ? 1 : until;
+        mReaderFailedAttempts = 0;
+    }
+
+    // --- shared reader lockout: the same timed lockout and attempt count across
+    // BiometricPrompt (this service) and the legacy FingerprintManager (FingerprintService),
+    // so a lockout on one API holds on the other and repeated single-attempt requests
+    // accumulate instead of resetting a per-session native counter (ADR 0095/0098).
+
+    /** Whether the fingerprint reader is in timed lockout right now. */
+    boolean readerLockedOut() {
+        return lockedOut();
+    }
+
+    /** A failed match on either API; locks the reader out once the threshold is reached. */
+    void recordReaderFailedAttempt() {
+        synchronized (mLock) {
+            if (lockedOutLocked()) {
+                return;
+            }
+            if (++mReaderFailedAttempts >= MAX_FAILED_ATTEMPTS) {
+                lockOutLocked();
+            }
+        }
+    }
+
+    /** A successful match on either API; clears the shared attempt count and lockout. */
+    void recordReaderVerified() {
+        synchronized (mLock) {
+            mReaderFailedAttempts = 0;
+            mLockoutUntil = 0;
+        }
+    }
+
+    /** The reader reported a lockout within one session; start the shared timed lockout. */
+    void recordReaderLockout() {
+        synchronized (mLock) {
+            lockOutLocked();
         }
     }
 

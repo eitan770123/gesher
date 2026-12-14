@@ -12,8 +12,11 @@ package com.gesher.server;
  * "secure" to a credential Gesher can actually verify (ADR 0091, open
  * question 3), so the confirm-credential flow never promises what it cannot
  * do. With no backend (host tests, old builds) the device is not secure, as
- * before; a busy or policy-disabled verifier is not secure either, fail-closed
- * and only until Windows answers Available again.
+ * before. A configured credential stays secure while the verifier is only
+ * momentarily busy (DEVICE_BUSY): "secure" reflects whether a credential is
+ * enrolled, not whether a prompt can run this instant, so it does not flip
+ * during an in-progress verification. A missing, unconfigured or
+ * policy-disabled credential is not secure (fail-closed).
  *
  * <p>Every surface that answers "is the device secure" reads this one method,
  * so they cannot disagree: TrustService's {@code isDeviceSecure} (what
@@ -25,8 +28,16 @@ final class DeviceCredential {
     private DeviceCredential() {
     }
 
-    /** Whether {@code backend} can confirm a credential for the signed-in user. */
+    /** Whether {@code backend} has a credential enrolled for the signed-in user. */
     static boolean isSecure(WindowsHelloBackend backend) {
-        return backend != null && backend.availability() == WindowsHelloBackend.AVAILABLE;
+        if (backend == null) {
+            return false;
+        }
+        int availability = backend.availability();
+        // DEVICE_BUSY means a credential is enrolled but the verifier is busy right now
+        // (e.g. a verification is in progress): still secure, so the answer does not flip
+        // mid-operation. Only a missing, unconfigured or policy-disabled credential is not.
+        return availability == WindowsHelloBackend.AVAILABLE
+                || availability == WindowsHelloBackend.DEVICE_BUSY;
     }
 }

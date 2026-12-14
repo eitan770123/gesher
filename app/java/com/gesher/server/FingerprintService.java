@@ -43,14 +43,9 @@ public final class FingerprintService extends IFingerprintService.Default {
     static final String USE_FINGERPRINT = "android.permission.USE_FINGERPRINT";
     static final String USE_BIOMETRIC = "android.permission.USE_BIOMETRIC";
 
-    /** A match through this service, for AuthService's record of the last authentication. */
-    public interface MatchListener {
-        void onFingerprintVerified(int userId, String packageName);
-    }
-
     private final AuthService.Host mHost;
     private final WindowsFingerprintBackend mBackend;  // null: no WinBio natives
-    private final MatchListener mMatches;              // null: nobody records matches
+    private final AuthService mAuth;  // records matches and shares the reader lockout
     private final Object mLock = new Object();
     private long mNextRequestId = 1;  // guarded by mLock
     private Session mSession;         // guarded by mLock: the prompt being shown
@@ -61,10 +56,10 @@ public final class FingerprintService extends IFingerprintService.Default {
     private static final long SETTLE_MS = 400;
 
     public FingerprintService(AuthService.Host host, WindowsFingerprintBackend backend,
-            MatchListener matches) {
+            AuthService auth) {
         mHost = host;
         mBackend = backend;
-        mMatches = matches;
+        mAuth = auth;
     }
 
     /** One authenticate call: its client, and the prompt once it is shown. */
@@ -237,6 +232,12 @@ public final class FingerprintService extends IFingerprintService.Default {
                 error(session, ERROR_HW_UNAVAILABLE);
                 return;
         }
+        // The reader's timed lockout is shared with BiometricPrompt (AuthService): a lockout
+        // reached on either API holds here too, so this request does not reset it.
+        if (mAuth.readerLockedOut()) {
+            error(session, ERROR_LOCKOUT);
+            return;
+        }
         Session previous;
         synchronized (mLock) {
             previous = mSession;
@@ -275,6 +276,7 @@ public final class FingerprintService extends IFingerprintService.Default {
         synchronized (mLock) {
             if (mSession != session) return;
         }
+        mAuth.recordReaderFailedAttempt();
         try {
             session.receiver.onAuthenticationFailed();
         } catch (RemoteException e) {
@@ -291,9 +293,8 @@ public final class FingerprintService extends IFingerprintService.Default {
         session.token.unlinkToDeath(session, 0);
         SystemServer.log("fingerprint: request " + session.requestId + " result " + result);
         if (result == WindowsFingerprintBackend.VERIFIED) {
-            if (mMatches != null) {
-                mMatches.onFingerprintVerified(session.userId, session.request.packageName);
-            }
+            mAuth.recordReaderVerified();
+            mAuth.noteFingerprintVerified(session.userId, session.request.packageName);
             try {
                 session.receiver.onAuthenticationSucceeded(anonymous(), session.userId,
                         mHost.isTpmAvailable());
@@ -301,6 +302,9 @@ public final class FingerprintService extends IFingerprintService.Default {
                 SystemServer.log("fingerprint: client gone before its result: " + e);
             }
             return;
+        }
+        if (result == WindowsFingerprintBackend.LOCKOUT) {
+            mAuth.recordReaderLockout();
         }
         error(session, toError(result));
     }

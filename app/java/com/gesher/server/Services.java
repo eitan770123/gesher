@@ -405,8 +405,7 @@ public final class Services {
         // own "touch the sensor" dialog forever (Bank Discount).
         services.put(Context.FINGERPRINT_SERVICE, StandIn.of(
                 android.hardware.fingerprint.IFingerprintService.class,
-                new FingerprintService(authHost, fingerprintReader,
-                        auth::noteFingerprintVerified)).asBinder());
+                new FingerprintService(authHost, fingerprintReader, auth)).asBinder());
         services.put(Context.SHORTCUT_SERVICE, StandIn.of(
                 android.content.pm.IShortcutService.class,
                 new DeviceServices.ShortcutService(pm, am.callers())).asBinder());
