@@ -2,13 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Gesher (devices track, ADR 0099): a persistent RSA wrapping key in the
 // machine's TPM (Microsoft Platform Crypto Provider), for the AndroidKeyStore
-// master key (ADR 0091 phase 3, first half). Every unwrap shows Windows' own
-// consent prompt (NCRYPT_UI_PROTECT_KEY_FLAG): the key is used only after the
-// signed-in user confirms with Hello. Nothing here falls back to a software
-// provider: without a TPM the answer is kNoProvider, and the keystore stays in
-// its unencrypted GKS1 form (today's behavior) — never a false claim of
-// hardware backing. The strength claim stays Class 2 until phase 2 (auth
-// tokens) lands; this phase only protects keys at rest.
+// master key (ADR 0091 phase 3, first half). This protects bytes at rest;
+// it does not authorize individual Android key operations. A Windows UI
+// policy is requested, but providers that reject it as unsupported remain
+// usable without a consent prompt. No Hello or per-use authentication is
+// guaranteed. Nothing here falls back to a software provider: without a TPM
+// the answer is kNoProvider. Callers must preserve an existing wrapped store
+// when its key is unavailable. Fingerprint strength remains Class 2.
 #pragma once
 
 #include <windows.h>
@@ -22,21 +22,20 @@ namespace gesher::devices::keywrap {
 enum class Status {
   kReady,       // the key exists (or was created) and the operation worked
   kNoProvider,  // no TPM / the Platform Crypto Provider is unavailable
-  kNoKey,       // no wrapping key by this name (unwrap, delete and key status only)
+  kNoKey,       // no wrapping key by this name under the current Windows identity
   kNotHardware, // the provider's key is not hardware-backed after all
   kCanceled,    // the user dismissed Windows' consent prompt
   kError,       // a Windows call failed (*hr says which)
 };
 
 // The persistent wrapping key's name: "Gesher-KeyWrap-" + the app's package
-// with dots as dashes, at most 128 wide chars. One key per app, so one app
-// cannot unwrap another's master key by name.
+// with dots as dashes, at most 128 wide chars. Naming is not an access-control
+// boundary; isolation must be enforced by the runtime and Windows identity.
 bool KeyName(const wchar_t* packageName, wchar_t* out, size_t outChars);
 
 // Creates the wrapping key if it is missing (RSA-2048, decrypt-only, never
-// exportable, Windows asks for Hello on every use), or opens the existing one.
-// The UI policy is set after finalizing, so creating the key shows no prompt;
-// the first unwrap is the one that prompts.
+// exportable), or opens the existing one. A UI policy is requested after
+// finalizing; lack of provider support does not prevent wrapping.
 Status EnsureKey(const wchar_t* keyName, HRESULT* hr);
 
 // Wraps `plain` (at most 190 bytes: RSA-2048 OAEP-SHA256) with the key's
@@ -44,15 +43,16 @@ Status EnsureKey(const wchar_t* keyName, HRESULT* hr);
 Status Wrap(const wchar_t* keyName, const uint8_t* plain, size_t plainLen,
             std::vector<uint8_t>* wrapped, HRESULT* hr);
 
-// Unwraps with the TPM-held private part. Shows Windows' consent prompt.
+// Unwraps with the TPM-held private part under the current Windows identity.
+// A consent prompt depends on provider support for the requested UI policy.
 Status Unwrap(const wchar_t* keyName, const uint8_t* wrapped, size_t wrappedLen,
               std::vector<uint8_t>* plain, HRESULT* hr);
 
 // Whether the wrapping key exists, without creating it and without prompting:
-// kReady when it exists and is hardware-backed, kNoKey when no key by this
-// name exists, kNotHardware / kNoProvider / kError otherwise. The keystore
-// uses it to tell a wrapping key that is gone (its store is orphaned) from a
-// transient unwrap failure.
+// kReady when it exists and is hardware-backed, kNoKey when this Windows
+// identity cannot find it, kNotHardware / kNoProvider / kError otherwise.
+// kNoKey does not establish that the original identity's key is lost and
+// must never authorize deleting or replacing the wrapped store.
 Status KeyStatus(const wchar_t* keyName, HRESULT* hr);
 
 // Deletes the wrapping key. Tests only: the keystore never calls this.
