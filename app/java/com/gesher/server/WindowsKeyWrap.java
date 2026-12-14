@@ -9,12 +9,13 @@ package com.gesher.server;
  * and keywrap_win.cc). One persistent RSA-2048 key per app, in the Microsoft
  * Platform Crypto Provider: its private part never leaves the TPM.
  *
- * <p>Wrapping a master key uses the public part and is silent. Unwrapping
- * shows Windows' own consent prompt on every use (the key carries
- * {@code NCRYPT_UI_PROTECT_KEY_FLAG}), so a master key is released only after
- * the signed-in user confirms with Hello. There is no software fallback: when
- * the machine has no TPM, {@link #status} answers {@link #NO_PROVIDER} and
- * the keystore keeps its unencrypted GKS1 form.
+ * <p>Wrapping a master key uses the public part and is silent. The native
+ * bridge requests {@code NCRYPT_UI_PROTECT_KEY_FLAG}, but permits providers
+ * that reject that policy as unsupported. Unwrapping therefore does not
+ * guarantee a consent prompt or Hello verification. Wrapping protects stored
+ * bytes, not individual Android key operations. There is no software-provider
+ * fallback: without a TPM, {@link #status} answers {@link #NO_PROVIDER}.
+ * An existing encrypted store must remain intact when its key is unavailable.
  *
  * <p>Public (not package-private like {@code WindowsHello}) because the
  * AndroidKeyStore provider runs in app processes, in another package.
@@ -26,7 +27,7 @@ public final class WindowsKeyWrap {
     public static final int READY = 0;
     /** No TPM / the Platform Crypto Provider is unavailable. */
     public static final int NO_PROVIDER = 1;
-    /** No wrapping key by this name (unwrap only). */
+    /** No wrapping key by this name is accessible under the current Windows identity. */
     public static final int NO_KEY = 2;
     /** The provider's key is not hardware-backed after all. */
     public static final int NOT_HARDWARE = 3;
@@ -63,7 +64,7 @@ public final class WindowsKeyWrap {
         return nativeWrap(packageName, plain, hr);
     }
 
-    /** Unwraps with the app's TPM key. Shows Windows' consent prompt on every use. */
+    /** Unwraps with the app's TPM key; consent UI depends on provider support. */
     public byte[] unwrap(String packageName, byte[] wrapped) {
         if (packageName == null || wrapped == null) return null;
         int[] hr = new int[1];
@@ -73,10 +74,11 @@ public final class WindowsKeyWrap {
     /**
      * Whether the app's TPM wrapping key exists, without creating it and
      * without prompting: {@link #READY} when it exists and is hardware-backed,
-     * {@link #NO_KEY} when no key by this name exists, {@link #NOT_HARDWARE},
-     * {@link #NO_PROVIDER} or {@link #ERROR} otherwise. The keystore uses it
-     * to tell a wrapping key that is gone (its store is orphaned and must be
-     * reset) from a transient unwrap failure (the store stays, failing closed).
+     * {@link #NO_KEY} when the current Windows identity cannot find a key by
+     * this name, {@link #NOT_HARDWARE}, {@link #NO_PROVIDER} or {@link #ERROR}
+     * otherwise. A missing key does not establish that another identity's key
+     * is lost. The keystore preserves its store, wrap and recovery files and
+     * fails closed when unwrapping is unavailable, including {@code NO_KEY}.
      */
     public int keyStatus(String packageName) {
         if (packageName == null) return ERROR;
