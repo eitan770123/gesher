@@ -63,8 +63,14 @@ final class AuthGate {
         long lastAuthenticationTime(int userId, int authenticators);
     }
 
+    /** Monotonic clock source, overridable in host-JVM tests without Android natives. */
+    interface Clock {
+        long now();
+    }
+
     private static volatile Service sTestService;
     private static volatile Boolean sTestHardwareBacked;
+    private static volatile Clock sTestClock;
     /** The auth time that authorized the last per-use release of each alias. */
     private static final Map<String, Long> sUsedTokens = new HashMap<>();
 
@@ -81,13 +87,24 @@ final class AuthGate {
         sTestHardwareBacked = backed;
     }
 
-    /** Tests only: forgets the injected service, the hardware answer and used tokens. */
+    /** Tests only: the monotonic clock to read instead of SystemClock.elapsedRealtime(). */
+    static void setClockForTest(Clock clock) {
+        sTestClock = clock;
+    }
+
+    /** Tests only: forgets the injected service, clock, hardware answer and used tokens. */
     static void resetForTest() {
         sTestService = null;
         sTestHardwareBacked = null;
+        sTestClock = null;
         synchronized (sUsedTokens) {
             sUsedTokens.clear();
         }
+    }
+
+    private static long now() {
+        Clock clock = sTestClock;
+        return clock != null ? clock.now() : android.os.SystemClock.elapsedRealtime();
     }
 
     static int currentUser() {
@@ -134,7 +151,7 @@ final class AuthGate {
      */
     static boolean authorizes(long last, int validitySeconds, String alias) {
         if (last == NO_AUTHENTICATION) return false;
-        long now = android.os.SystemClock.elapsedRealtime();
+        long now = now();
         if (last > now) return false;  // a clock that went backwards: never trust it
         if (validitySeconds > 0) {
             return now - last <= (long) validitySeconds * 1000;

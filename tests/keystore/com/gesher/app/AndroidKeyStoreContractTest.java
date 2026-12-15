@@ -732,6 +732,7 @@ public final class AndroidKeyStoreContractTest {
                 "GKS6 round-trips the user-authentication policy");
 
         try {
+            AuthGate.setClockForTest(() -> 10_000L);
             AuthGate.setHardwareBackedForTest(true);
             AuthGate.setServiceForTest((u, a) -> AuthGate.NO_AUTHENTICATION);
             perOp.requireAuthenticated("auth");   // per-operation: not gated by the keystore
@@ -740,7 +741,7 @@ public final class AndroidKeyStoreContractTest {
                     "a time-based key with no fresh authentication",
                     () -> timeBased.requireAuthenticated("auth"));
 
-            AuthGate.setServiceForTest((u, a) -> android.os.SystemClock.elapsedRealtime());
+            AuthGate.setServiceForTest((u, a) -> 10_000L);
             AuthGate.setHardwareBackedForTest(false);
             rejects(android.security.keystore.UserNotAuthenticatedException.class,
                     "a time-based key on a store that is not TPM-wrapped",
