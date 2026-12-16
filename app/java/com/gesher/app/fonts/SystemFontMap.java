@@ -15,6 +15,8 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
 
 /**
  * The system font map, from {@code $ANDROID_ROOT/etc/fonts.xml} and the font files in
@@ -65,15 +67,33 @@ public final class SystemFontMap {
         return androidRoot() + "/fonts/";
     }
 
-    /**
-     * Installs the system font map once per process. Returns a description ("N typefaces
-     * from FILE (...)"), or null when there is no fonts.xml (no fonts installed: the
-     * framework keeps its empty map). libandroid_runtime must be loaded.
-     */
-    public static synchronized String load() throws Exception {
-        if (sLoaded != null) {
-            return sLoaded;
+    private static final class Prepared {
+        final File xml;
+        final FontConfig config;
+        final String windows;
+        final Map<String, FontFamily[]> fallback;
+
+        Prepared(File xml, FontConfig config, String windows) {
+            this.xml = xml;
+            this.config = config;
+            this.windows = windows;
+            this.fallback = SystemFonts.buildSystemFallback(config);
         }
+    }
+
+    private static FutureTask<Prepared> pending;
+
+    /** Overlap font discovery with process services. Typeface stays on the main thread. */
+    public static synchronized void prepareAsync() {
+        if (pending != null || sLoaded != null) return;
+        FutureTask<Prepared> task = new FutureTask<>(SystemFontMap::prepare);
+        Thread worker = new Thread(task, "gesher-fonts");
+        worker.setDaemon(true);
+        worker.start();
+        pending = task;
+    }
+
+    private static Prepared prepare() throws Exception {
         File xml = new File(fontsXml());
         if (!xml.isFile()) {
             return null;
@@ -103,7 +123,35 @@ public final class SystemFontMap {
                         + fonts + " fonts) of Windows' from " + dir;
             }
         }
-        Map<String, FontFamily[]> fallback = SystemFonts.buildSystemFallback(config);
+        return new Prepared(xml, config, windows);
+    }
+
+    /**
+     * Installs the system font map once per process. Returns a description ("N typefaces
+     * from FILE (...)"), or null when there is no fonts.xml (no fonts installed: the
+     * framework keeps its empty map). libandroid_runtime must be loaded.
+     */
+    public static synchronized String load() throws Exception {
+        if (sLoaded != null) {
+            return sLoaded;
+        }
+        Prepared fonts;
+        FutureTask<Prepared> task = pending;
+        pending = null;
+        try {
+            fonts = task == null ? prepare() : task.get();
+        } catch (ExecutionException e) {
+            if (e.getCause() instanceof Error) throw (Error) e.getCause();
+            throw (Exception) e.getCause();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw e;
+        }
+        if (fonts == null) return null;
+        File xml = fonts.xml;
+        FontConfig config = fonts.config;
+        String windows = fonts.windows;
+        Map<String, FontFamily[]> fallback = fonts.fallback;
         Map<String, Typeface> map = SystemFonts.buildSystemTypefaces(config, fallback);
         if (!map.containsKey(Typeface.DEFAULT_FAMILY)) {
             throw new IllegalStateException(xml + " defines no " + Typeface.DEFAULT_FAMILY

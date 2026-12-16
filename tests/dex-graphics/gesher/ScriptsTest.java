@@ -52,7 +52,9 @@ public final class ScriptsTest {
     System.loadLibrary("android_runtime");
     String how = null;
     try {
+      SystemFontMap.prepareAsync();
       how = SystemFontMap.load();
+      check(how != null && how.equals(SystemFontMap.load()), "font map reused after preparation");
     } catch (Throwable t) {
       t.printStackTrace();
     }

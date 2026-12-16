@@ -198,6 +198,7 @@ public final class GesherAppProcess {
         // which static final fields JNI may still overwrite, as Typeface's font map
         // does) follow it.
         dalvik.system.VMRuntime.getRuntime().setTargetSdkVersion(targetSdkVersion);
+        if (startSeq != 0) com.gesher.app.fonts.SystemFontMap.prepareAsync();
         // The zygote's child starts its binder thread pool (ZygoteInit.nativeZygoteInit);
         // here two Java threads join it, before the server can call in.
         com.gesher.server.SystemServer.startBinderThreads("app", 2);
