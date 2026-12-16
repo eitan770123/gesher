@@ -50,7 +50,38 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  keystore-protection:
+    needs: framework
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21.0.13'
+      - uses: actions/download-artifact@v4
+        with:
+          name: framework-classes
+          path: keystore-inputs
+      # Linux's compiler output contains case-distinct class names. Keep the
+      # exact ZIPs on the Java classpath so Windows cannot collapse those files.
+      - name: Real Windows DPAPI persistence, migration, tamper and multiprocess contracts
+        shell: pwsh
+        run: |
+          python tools/test_keystore_fallback.py --java-home "$env:JAVA_HOME" --framework-classes keystore-inputs/framework-classes.zip --core-classes keystore-inputs/coremod.zip --cxx cl
+          if ($LASTEXITCODE -ne 0) { throw 'Windows keystore DPAPI contracts failed' }
+
   runner-route:
+    if: inputs.local-runner
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -66,7 +97,9 @@ jobs:
   # Linux build host from the pinned AOSP sources.
   host-tools:
     needs: runner-route
-    runs-on: ${{ fromJSON(needs.runner-route.outputs.runner) }}
+    # The default hosted path doesn't need another runner to authorize it.
+    if: ${{ !cancelled() && (!inputs.local-runner || needs.runner-route.result == 'success') }}
+    runs-on: ${{ fromJSON(!inputs.local-runner && '"ubuntu-24.04"' || needs.runner-route.outputs.runner) }}
     timeout-minutes: 75
     outputs:
       key: ${{ steps.key.outputs.key }}
@@ -134,8 +167,14 @@ jobs:
       - name: Install build tools
         if: steps.reuse.outputs.build == 'true' && runner.environment != 'self-hosted'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ninja-build bison flex ccache libc++-18-dev libc++abi-18-dev
+          packages=(ninja-build bison flex ccache libc++-18-dev libc++abi-18-dev)
+          for package in "${packages[@]}"; do
+            if [[ $(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null) != installed ]]; then
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends "${packages[@]}"
+              break
+            fi
+          done
 
       - name: Host generator reuse contracts
         run: python3 -m unittest discover -s tools/ci -p test_host_tools_cache.py
@@ -226,7 +265,8 @@ jobs:
 
   framework:
     needs: [host-tools, runner-route]
-    runs-on: ${{ fromJSON(needs.runner-route.outputs.runner) }}
+    if: ${{ !cancelled() && needs.host-tools.result == 'success' && (!inputs.local-runner || needs.runner-route.result == 'success') }}
+    runs-on: ${{ fromJSON(!inputs.local-runner && '"ubuntu-24.04"' || needs.runner-route.outputs.runner) }}
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
@@ -260,7 +300,8 @@ jobs:
       # The tools are linked against libc++, as Soong links them.
       - name: Install the host tools' runtime
         run: |
-          if [[ "$RUNNER_ENVIRONMENT" != self-hosted ]]; then
+          if [[ "$RUNNER_ENVIRONMENT" != self-hosted ]] &&
+             [[ $(dpkg-query -W -f='${db:Status-Status}\n' libc++1-18 libc++abi1-18 2>/dev/null) != $'installed\ninstalled' ]]; then
             sudo apt-get install -y --no-install-recommends libc++1-18 libc++abi1-18
           fi
           missing=$(for t in $(find dist-host -type f); do ldd "$t" | sed -n "s|^|$t: |; /not found/p"; done)
@@ -298,6 +339,9 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
+
+      - name: Acquire the shared verified R8 compiler
+        run: bash tools/ci/setup-r8.sh
 
       # Restored and saved apart (actions/cache saves only when the whole
       # job passes, and the javac step may still fail): each is saved right
@@ -454,15 +498,9 @@ jobs:
       # classes, so they are built here, next to them.
       - name: Build gesher-app and lifecycle.apk
         env:
-          # Reuse one verified compiler across all app and fixture builders.
-          R8_JAR: ${{ runner.temp }}/gesher-r8.jar
           # Retain this exact build dependency for the framework host contracts.
           APKSIG_JAR: ${{ runner.temp }}/gesher-apksig.jar
         run: |
-          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o "$R8_JAR.download" \
-            https://dl.google.com/android/maven2/com/android/tools/r8/9.5.26/r8-9.5.26.jar
-          printf '%s  %s\n' 3502f087388ce95bbf5254555927f09385dc2636873964d0bd53f3eaf4fb49ad "$R8_JAR.download" | sha256sum --check --strict
-          mv "$R8_JAR.download" "$R8_JAR"
           app/build.sh out/app --framework-classes out/framework/classes --core-classes out/coremod
           python3 tests/host-net-proxy/run.py --java-home "$JAVA_HOME" \
             --proxy-source third_party/aosp/frameworks/base/core/java/android/net/Proxy.java
@@ -483,15 +521,16 @@ jobs:
           BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" APP_DIR="$PWD/tests/apps/exitstatusapp" tests/apps/lifecycle/build.sh out/app --framework-res out/framework-res/framework-res.apk --framework-classes out/framework/classes --core-classes out/coremod
           BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" APP_DIR="$PWD/tests/apps/crashnotice" tests/apps/lifecycle/build.sh out/app --framework-res out/framework-res/framework-res.apk --framework-classes out/framework/classes --core-classes out/coremod
           # Signed fixtures the package job runs on the installed runtime (run-windows.ps1).
-          for fixture in activity-launch-reset-signed activity-restore-signed service-rebind-signed storage-migration-signed keystore; do
+          for fixture in activity-launch-reset-signed activity-restore-signed service-rebind-signed storage-migration-signed keystore portable-transfer; do
             BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" APP_DIR="$PWD/tests/apps/$fixture" SIGN_TEST_APK=1 tests/apps/lifecycle/build.sh out/app --framework-res out/framework-res/framework-res.apk --framework-classes out/framework/classes --core-classes out/coremod
           done
           python3 tools/test_device_admin_runtime.py --fixtures-only --aapt2 "$PWD/work/build-tools-36.1/aapt2" --android-jar "$PWD/out/framework-res/framework-res.apk" --java-home "$JAVA_HOME" --output out/app/deviceadmin
           BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" bash tests/apps/sharedlibraryapp/build.sh out/app --framework-res out/framework-res/framework-res.apk --framework-classes out/framework/classes --core-classes out/coremod
-          BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" tests/apps/lifecycle/build.sh out/app \
+          # The bundled demo must meet the ordinary protected APK signature contract.
+          SIGN_TEST_APK=1 BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" tests/apps/lifecycle/build.sh out/app \
             --framework-res out/framework-res/framework-res.apk \
             --framework-classes out/framework/classes --core-classes out/coremod
-          BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" tests/apps/uiapp/build.sh out/app \
+          SIGN_TEST_APK=1 BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" tests/apps/uiapp/build.sh out/app \
             --framework-res out/framework-res/framework-res.apk \
             --framework-classes out/framework/classes --core-classes out/coremod
           BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" tests/apps/components/build.sh out/app \
@@ -513,6 +552,10 @@ jobs:
           BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" APP_DIR="$PWD/tests/apps/nodevices" tests/apps/lifecycle/build.sh out/app \
             --framework-res out/framework-res/framework-res.apk \
             --framework-classes out/framework/classes --core-classes out/coremod
+          # Device-credential confirmation's test app (ADR 0091).
+          BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" APP_DIR="$PWD/tests/apps/hellocred" tests/apps/lifecycle/build.sh out/app \
+            --framework-res out/framework-res/framework-res.apk \
+            --framework-classes out/framework/classes --core-classes out/coremod
           BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" tests/apps/devsvc/build.sh out/app \
             --framework-res out/framework-res/framework-res.apk \
             --framework-classes out/framework/classes --core-classes out/coremod
@@ -524,6 +567,12 @@ jobs:
           BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" bash tests/apps/microgprobe/build.sh out/app \
             --framework-res out/framework-res/framework-res.apk \
             --framework-classes out/framework/classes --core-classes out/coremod
+          # Native enrollment needs a verified signer; metadata mutation tests
+          # deliberately retain the distinct original unsigned fixture above.
+          SIGN_TEST_APK=1 BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" bash tests/apps/microgprobe/build.sh out/app/native-security \
+            --framework-res out/framework-res/framework-res.apk \
+            --framework-classes out/framework/classes --core-classes out/coremod
+          cp out/app/native-security/microgprobe.apk out/app/microgprobe-native-security.apk
           # Actual service-first foreground delegation and selective background window probes.
           BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" bash tests/apps/windowpromotion/build.sh out/app \
             --framework-res out/framework-res/framework-res.apk \
@@ -543,7 +592,8 @@ jobs:
           # Ordinary package publication events and cross-process metadata-cache observers.
           BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" bash tests/apps/packageevents/build.sh out/app \
             --framework-res out/framework-res/framework-res.apk \
-            --framework-classes out/framework/classes --core-classes out/coremod
+            --framework-classes out/framework/classes --core-classes out/coremod \
+            --app-classes out/app/gesher-app-classes.jar
           # Gesher Camera (hwsvc2, ADR 0051): ACTION_IMAGE_CAPTURE's app, shipped with Gesher.
           BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" bash tests/apps/iconbundle/build.sh out/app \
             --framework-res out/framework-res/framework-res.apk
@@ -591,9 +641,25 @@ jobs:
           BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" tests/apps/web3app/build.sh out/app --framework-res out/framework-res/framework-res.apk --framework-classes out/framework/classes --core-classes out/coremod  # web3 (ADR 0058)
           BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" tests/apps/gmsapp/build.sh out/app --framework-res out/framework-res/framework-res.apk --framework-classes out/framework/classes --core-classes out/coremod
 
+      - name: Durable USB permission identity and failure contracts
+        run: python3 tools/test_usb_permission_decisions.py --java-home "$JAVA_HOME"
+
+      - name: Protected storage publication before native application admission
+        run: python3 tools/test_protected_storage_publication.py --java-home "$JAVA_HOME"
+
+      - name: Authenticated installed APK report boundary contracts
+        run: python3 tools/test_installed_apk_report.py --java-home "$JAVA_HOME"
+
       - name: Package UID admission, permission and interruption contracts
         run: |
           python3 tools/test_package_uid_isolation.py --java-home "$JAVA_HOME" \
+            --framework-classes out/framework/classes --core-classes out/coremod \
+            --app-classes out/app/gesher-app-classes.jar \
+            --apksig "$RUNNER_TEMP/gesher-apksig.jar"
+
+      - name: Standalone pre-APK permission review and admission lifetime contracts
+        run: |
+          python3 tools/test_standalone_permission_review.py --java-home "$JAVA_HOME" \
             --framework-classes out/framework/classes --core-classes out/coremod \
             --app-classes out/app/gesher-app-classes.jar \
             --apksig "$RUNNER_TEMP/gesher-apksig.jar"
@@ -611,6 +677,10 @@ jobs:
             --framework-classes out/framework/classes --core-classes out/coremod \
             --app-classes out/app/gesher-app-classes.jar \
             --apksig "$RUNNER_TEMP/gesher-apksig.jar"
+
+      - name: Software keystore rejects unimplemented authentication requirements
+        run: |
+          python3 tools/test_keystore_fallback.py --java-home "$JAVA_HOME"             --framework-classes out/framework/classes --core-classes out/coremod
 
       - name: Unsupported connectionless handwriting callback contracts
         run: |
@@ -649,6 +719,9 @@ jobs:
             --framework-classes out/framework/classes --core-classes out/coremod \
             --app-classes out/app/gesher-app-classes.jar \
             --apksig "$RUNNER_TEMP/gesher-apksig.jar"
+
+      - name: Portable Windows consent context contracts
+        run: python3 tools/test_portable_context.py --java-home "$JAVA_HOME"
 
       - name: External storage consent, publication and directory contracts
         run: |
@@ -813,6 +886,7 @@ jobs:
           python3 tools/test_bluetooth_requests.py "${args[@]}"
           python3 tools/test_null_bindings.py "${args[@]}"
           python3 tools/test_service_rebinding.py "${args[@]}"
+          python3 tools/test_task_removed_services.py "${args[@]}"
           python3 tools/test_android_keystore.py "${args[@]}"
           "$JAVA_HOME/bin/javac" -cp work/sdk-36/android.jar \
             -d "$RUNNER_TEMP/media-receiver-sdk" \
@@ -1018,6 +1092,7 @@ jobs:
             out/app/lifecycle.apk out/app/components.apk out/app/peer.apk out/app/uiapp.apk out/app/dbapp.apk out/app/devsvc.apk out/app/devices.apk out/app/nodevices.apk out/app/gmsapp.apk dist-framework/
           cp out/framework-res-after/framework-res.apk dist-framework/framework-res-after.apk
           cp out/app/popupapp.apk dist-framework/
+          cp out/app/portable-transfer.apk dist-framework/
           cp out/app/split-package-fixtures.zip dist-framework/
           cp out/app/gesher-camera.apk dist-framework/
           cp out/app/gesher-tts.apk dist-framework/
@@ -1036,6 +1111,7 @@ jobs:
           cp out/app/web3app.apk dist-framework/
           cp out/app/services-tests.dex dist-framework/
           cp out/app/microgprobe.apk dist-framework/
+          cp out/app/microgprobe-native-security.apk dist-framework/
           cp out/app/windowpromotion-target.apk out/app/windowpromotion-source.apk out/app/windowpromotion-control.dex dist-framework/
           cp out/app/orderedbroadcast-source.apk out/app/orderedbroadcast-target.apk dist-framework/
           cp out/app/webviewlifecycle.apk dist-framework/
@@ -1045,6 +1121,7 @@ jobs:
           cp out/app/icon-base.apk out/app/icon-density.apk out/app/icon-bundle.apks out/app/icon-bundle.xapk dist-framework/
           cp out/app/exitstatusapp.apk dist-framework/
           cp out/app/crashnotice.apk dist-framework/
+          cp out/app/hellocred.apk dist-framework/
           cp out/app/activity-launch-reset-signed.apk out/app/activity-restore-signed.apk out/app/service-rebind-signed.apk out/app/storage-migration-signed.apk out/app/keystore.apk dist-framework/
           cp out/app/deviceadmin/deviceadmin-*.apk dist-framework/
           cp out/app/sharedlibraryapp.apk out/app/sharedlibrarydlc.apk out/app/sharedlibraryafter.apk out/app/sharedlibraryafterdlc.apk out/app/sharedlibrarybad.apk out/app/shared-base-v1.jar out/app/shared-base-v2.jar out/app/shared-entry.jar dist-framework/

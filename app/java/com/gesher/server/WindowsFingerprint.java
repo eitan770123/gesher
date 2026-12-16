@@ -32,6 +32,8 @@ final class WindowsFingerprint implements WindowsFingerprintBackend {
     /** The backend, or null when the natives are not in this runtime (host tests, old builds). */
     static WindowsFingerprint create() {
         try {
+            // WinBio verifies the process SID. Never verify the private service identity.
+            if (ProtectedRuntime.enabled()) return null;
             nativeAvailability(new int[1]);
             return new WindowsFingerprint();
         } catch (UnsatisfiedLinkError unavailable) {

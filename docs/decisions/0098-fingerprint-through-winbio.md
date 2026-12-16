@@ -72,9 +72,17 @@ PowerShell probes (WinBio through P/Invoke, no Gesher code):
   Failed synchronous cleanup of an availability probe also makes the reader unavailable,
   so later queries cannot keep opening sessions after an uncertain close.
 
+## Runtime identity
+
+WinBio verifies the process account. The reader is available only when Gesher
+runs as the desktop user, including portable mode. In protected mode the
+system server would verify a different account, so neither API nor the package
+manager offers that reader. An unknown startup identity also disables it.
+The upstream credential service and keystore keep their own policies.
+
 ## Validation
 
-- `tools/test_auth_service_contracts.py`: 219 checks, including the production service
+- `tools/test_auth_service_contracts.py`: 303 checks, including the production service
   and Java session ownership, with reader/clock/JNI boundaries supplied by isolated
   fixtures. These checks do not exercise a physical reader.
 - `winbio_lifecycle_windows_test.cc` includes the production native worker, callback

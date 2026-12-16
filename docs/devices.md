@@ -207,6 +207,18 @@ Tests: `tools/test_captioning_contracts.py`, `tests/captioning/caption_windows_t
   device's sizes, LENS_FACING_FRONT unless configured as the rear camera
   (`GESHER_CAMERA_REAR_ID`; the test camera: BACK), one partial
   result, the available request/result/characteristics keys.
+- Explicit shared front/rear selection: `gesher-app cameras` lists the available
+  cameras; `gesher-app cameras both CAMERA_ID` lets the user choose one physical
+  Windows camera for apps requesting either facing. Gesher lists front and rear
+  aliases of that same capture source. This is an opt-in desktop adaptation,
+  not an additional physical camera: sizes, frame rates, autofocus, permissions
+  and camera privacy remain those of the real device. It does not promise
+  simultaneous capture through both aliases. `gesher-app cameras rear CAMERA_ID`
+  selects rear mounting only; `gesher-app cameras reset` clears the choice.
+  The selected Windows device's encoded identifier is stored with a `both:`
+  prefix in the existing `camera-rear` setting and passed through
+  `GESHER_CAMERA_REAR_ID`. Restart the running Gesher device after changing it.
+  A disconnected selection does not promote a different camera.
 - Rates and session capabilities (#56 C01): each size's minimum frame duration
   (and a JPEG's stall duration) is the fastest rate any of the device's native
   media types offers at that size (`MF_MT_FRAME_RATE` over YUY2, NV12, MJPG...;
@@ -403,10 +415,21 @@ photograph a document such as a cheque. The Control Center's Camera card has
   shows the file (its EXIF orientation applied), and has nothing to focus: an
   autofocus PC camera used for an image answers `autoFocus` at once and its
   Camera2 AF state stays INACTIVE, as a fixed-focus camera.
-- The question is asked once per client: from an app's open of the camera until
-  it closes it, a new size, a picture (`takePicture` reopens the device) or a
-  restarted preview keep the answer, and a cancelled question fails the client's
-  opens (`ERROR_CANCELLED`): Camera2's frames do not ask again, while a legacy
+- The PC-camera answer is kept from an app's open of the camera until it closes
+  it. For a selected image in the legacy Camera API, each explicit `startPreview`
+  selects a new image, even if the previous preview is still running: scanners
+  can start the second side of a cheque or retry without releasing the Camera.
+  The old preview stops before the picker opens, so its image is not scanned as
+  the next side while the user is choosing. Selected-image callbacks check the
+  preview and callback generations on Camera's event Looper before dispatch:
+  stale callbacks are discarded, and app-supplied buffers not yet delivered are
+  returned to the buffer pool. Buffers already owned by the app are not reclaimed.
+  Cancelling leaves the preview stopped
+  rather than replaying the old image. Individual preview frames and
+  `takePicture`'s internal picture-size reopen keep the current image and do not
+  ask again. Camera2 keeps the image until the client closes its camera.
+  A cancelled question fails the client's opens (`ERROR_CANCELLED`): Camera2's
+  frames do not ask again, while a legacy
   `startPreview` that failed after a cancel asks again when the app retries it.
   Legacy `Camera.open()` and
   `getParameters()` do not ask (apps probe a camera that way); `startPreview` asks,
@@ -437,6 +460,15 @@ photograph a document such as a cheque. The Control Center's Camera card has
   `tests/windows/shell/CameraImagePickerChecks.ps1` the Control Center's file
   handling. The Windows question and file picker and an app's live use of the
   frames are not exercised in CI.
+- `tools/test_legacy_camera_image_picker.py` runs the complete production legacy
+  camera session, preview threads and selected-image source with host adapters
+  for framework/graphics, permission checks, surface delivery and JPEG encoding.
+  It checks distinct images on consecutive explicit starts (with and without
+  `stopPreview`), stale callback rejection, manual-buffer ownership, still-capture
+  reuse, cancellation/retry, and stopping while the picker waits. On Windows,
+  also check a two-sided scan with both the dedicated image camera and an image
+  selected through a physical camera's source question;
+  confirm the second side and a retry each allow selecting a different file.
 
 ## Speech recognition
 

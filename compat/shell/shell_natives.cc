@@ -9,12 +9,10 @@
 #include <string>
 
 #include "core_jni_helpers.h"
+#include "gesher_jni.h"
 #include "shell_win32.h"
 
 namespace android {
-
-int RegisterGesherNatives(JNIEnv* env, const char* className, const JNINativeMethod* methods,
-                          int count);  // services_natives.cc
 
 static std::u16string ShellString(JNIEnv* env, jstring s) {
     if (s == nullptr) return std::u16string();
@@ -44,6 +42,21 @@ static jint Shell_createShortcut(JNIEnv* env, jclass, jstring link, jstring targ
             ShellString(env, link), ShellString(env, target), ShellString(env, arguments),
             ShellString(env, workDir), ShellString(env, icon), ShellString(env, description),
             ShellString(env, appId)));
+}
+
+static jstring Shell_createDesktopShortcut(JNIEnv* env, jclass, jstring link, jstring target,
+                                 jstring arguments, jstring workDir, jstring icon,
+                                 jstring description, jstring appId) {
+    return ShellJavaString(env, gesher::shell::CreateDesktopShortcut(
+            ShellString(env, link), ShellString(env, target), ShellString(env, arguments),
+            ShellString(env, workDir), ShellString(env, icon), ShellString(env, description),
+            ShellString(env, appId)));
+}
+
+static jboolean Shell_checkDesktopShortcut(JNIEnv* env, jclass, jstring path, jstring digest,
+                                           jboolean remove) {
+    return gesher::shell::CheckDesktopShortcut(ShellString(env, path), ShellString(env, digest),
+            remove == JNI_TRUE) ? JNI_TRUE : JNI_FALSE;
 }
 
 static jint Shell_setProcessAppId(JNIEnv* env, jclass, jstring appId) {
@@ -99,6 +112,11 @@ static const JNINativeMethod gShellMethods[] = {
      "(" SHELL_STRING SHELL_STRING SHELL_STRING SHELL_STRING SHELL_STRING SHELL_STRING
      SHELL_STRING ")I",
      GESHER_JNI(Shell_createShortcut)},
+    {"nativeCreateDesktopShortcut",
+     "(" SHELL_STRING SHELL_STRING SHELL_STRING SHELL_STRING SHELL_STRING SHELL_STRING
+     SHELL_STRING ")" SHELL_STRING, GESHER_JNI(Shell_createDesktopShortcut)},
+    {"nativeCheckDesktopShortcut", "(" SHELL_STRING SHELL_STRING "Z)Z",
+     GESHER_JNI(Shell_checkDesktopShortcut)},
     {"nativeSetProcessAppUserModelId", "(" SHELL_STRING ")I", GESHER_JNI(Shell_setProcessAppId)},
     {"nativeProcessAppUserModelId", "()" SHELL_STRING, GESHER_JNI(Shell_processAppId)},
     {"nativeMakeDirectories", "(" SHELL_STRING ")Z", GESHER_JNI(Shell_makeDirectories)},

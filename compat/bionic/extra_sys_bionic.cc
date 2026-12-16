@@ -670,9 +670,10 @@ int BIONIC_SYSV Mlockall(int flags) {
 int BIONIC_SYSV Munlockall() { return munlockall(); }
 int BIONIC_SYSV Zero2(const void*, size_t) { return 0; }
 int BIONIC_SYSV Zero1(int) { return 0; }
-int BIONIC_SYSV Mincore(void*, size_t len, unsigned char* vec) {
-  for (size_t i = 0; i < (len + 4095) / 4096; ++i) vec[i] = 1;
-  return 0;
+// The mapping layer owns logical holes and PROT_NONE reservations as well as
+// the native working-set query; keep both libc and raw syscall results there.
+int BIONIC_SYSV Mincore(void* addr, size_t len, unsigned char* vec) {
+  return mincore(addr, len, vec);
 }
 int BIONIC_SYSV PosixMadvise(void*, size_t, int) { return 0; }
 int BIONIC_SYSV Dup3(int oldfd, int newfd, int flags) {
@@ -886,6 +887,12 @@ int BIONIC_SYSV Fstatfs(int fd, BionicStatfs* out) {
   std::string virtual_path;
   bool directory;
   if (::gesher::ProcfsDescriptor(fd, &virtual_path, &directory)) {
+    // USB /dev/block directories also carry their virtual identity. They
+    // retain Statfs(path)'s existing backing-volume policy, never procfs's
+    // type merely because their readonly metadata file has a tag.
+    if (virtual_path.rfind("/proc", 0) != 0 && virtual_path.rfind("/sys", 0) != 0) {
+      return Statfs(virtual_path.c_str(), out);
+    }
     FillVirtualStatfs(virtual_path, out);
     return 0;
   }

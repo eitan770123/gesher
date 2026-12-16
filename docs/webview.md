@@ -87,6 +87,18 @@ app-writable profile directory. The manifest public key gives it the stable ID
 runtime folder once per process. Only that worker's verified session and default
 execution context receive a unique per-owner native binding. A readiness and
 target-registration handshake precedes release of queued application loads.
+The worker acknowledges readiness only after all four network metadata listeners
+are installed. If its extension API bindings are not initialized yet, hello is
+retried within the existing handshake deadline; a partially initialized worker
+cannot release queued loads as though authentication were available.
+Each newly authenticated worker session first enables Runtime context
+notifications. If the existing 100 ms discovery turn still observes no context,
+it resets that session's Runtime domain once: an already enabled domain does not
+repeat its existing contexts, while an unnecessary disable can stall a fresh
+Runtime 131 worker. Both steps share the original 10 s handshake deadline.
+The reset is confined to that worker session; the packaged origin and
+default-context checks still establish the binding, and page sessions retain
+their own console subscriptions.
 
 Owners sharing one browser profile have separate channels, epochs, bindings and
 pending responses. Stop and Destroy invalidate view generations; each actual
@@ -107,6 +119,10 @@ or fall back to a second application consent prompt.
 
 Host tests exercise the production worker and Java coordinator, including
 identical URLs, multiple owners, asynchronous registration and stale replies.
+The isolated native `webview_auth_context_test` uses the real packaged worker and
+WebView2 to seed an already enabled domain, confirm that re-enabling loses the
+context notification, and verify recovery through the scoped reset. It does not
+replace the Windows/ART authentication and download checks.
 The Windows/ART fixture additionally covers real credential retries, cancellation,
 POST bodies, redirects, retained live DOM state, Stop and Destroy. Passing host
 tests does not by itself establish installed WebView2 extension/session behavior.
@@ -215,6 +231,17 @@ this result does not establish arbitrary accessibility or screen-reader UX.
 Controllers are created one at a time: a second
 `CreateCoreWebView2Controller` while one is pending fails with
 `ERROR_INVALID_STATE` (0x8007139f), so creations queue on the WebView thread.
+The queue also waits for the current host's authentication worker and network
+observer setup to finish, or for its startup to fail or be cancelled. Extension
+registration alone does not release this startup barrier. Existing setup
+deadlines remain unchanged. Continuations leave the SDK callback and do not
+advance from an STA message pumped inside a nested COM call. This applies to
+all SDK event/completion handlers and the synchronous host-object bridge,
+including CDP readiness callbacks.
+The posted continuation only marks pending work. The outer owner message loop
+starts the next controller after `DispatchMessage` returns, so a pump in the
+SDK's own tail after `Invoke` returns cannot start it either. No delay or
+controller retry substitutes for this dispatch boundary.
 
 ## Threads
 
@@ -274,6 +301,37 @@ current target SDKs is no). The app sees the `file:///` URLs everywhere
 (`getUrl`, `onPageStarted/Finished`, `WebResourceRequest`, console sources).
 Pages see the https origin: same-origin requests between assets work without
 `setAllowFileAccessFromFileURLs`; `location.protocol` is `https:`.
+
+Android exempts a file: page from CORS when the app calls
+`setAllowUniversalAccessFromFileURLs(true)` (Cordova does with
+`AndroidInsecureFileModeEnabled`): its requests carry `Origin: null` and are
+never checked. On WebView2 the file origin is a real https origin, so Chromium
+checks them, and a server that allows only `null` or nothing at all fails them
+(issue #784). With the setting on, Gesher enables the DevTools protocol's
+Fetch domain for that WebView (`FileOriginCors`): XHR and fetch requests pause
+at the request stage and their responses at the response stage, those the app
+supplies through `shouldInterceptRequest` included. Fetch filters reject the
+resource type `Preflight`; WebView2 reports preflights, and `fetch()`, as XHR.
+Each pause is answered on the WebView thread as soon as it comes. While the
+main frame shows a file page (a remote page that frames one gets nothing; a
+file frame nested in a remote frame of a file page is not told apart), a
+preflight from the file origin (OPTIONS with `Access-Control-Request-Method`)
+is answered as allowed (the method and headers asked for, credentials, cached
+600 s), and a cross-origin XHR or fetch response to it gets
+`Access-Control-Allow-Origin: https://gesher-file.example`,
+`Access-Control-Allow-Credentials: true` and every other header exposed; when
+the protocol refuses that answer, the request continues unchanged. Every other
+pause continues unchanged, and pauses that come while the WebView closes are
+continued by the host. The request itself still goes through WebView2 with its
+cookies and cache.
+
+Not covered: the server sees `Origin: https://gesher-file.example`, not
+`null`, so a server that checks the origin itself still refuses; a
+cross-origin redirect makes the next request's origin `null`, which gets no
+relief; http URLs from the file page are mixed content (`setMixedContentMode`
+is not applied); other requests that need CORS (EventSource, fonts, module
+scripts, `crossorigin` images, scripts and styles), workers and cross-origin
+frames. The WebView2 probe checks the mechanism (step 5).
 
 For a page-initiated `intent:` navigation, Gesher lets the application's
 `shouldOverrideUrlLoading` handle the original URI first. When it declines,
@@ -942,3 +1000,21 @@ authorized changed-source validation. A final source must include the latest
 verified integration.
 The separate Windows4/native evidence does not establish Web3 or release
 completion. No roadmap item or release gate is closed by this merge.
+
+Worker startup sends `Runtime.runIfWaitingForDebugger` on the exact registered
+extension-worker session before `Runtime.enable`, without waiting for enable's
+reply. A newly discovered worker may still be waiting for debugger startup;
+resuming it does not establish the authenticated binding or answer an app's
+credential prompt. The same context-origin, session, binding, epoch and consent
+checks and the original ten-second handshake deadline still apply.
+Protocol contract: https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-runIfWaitingForDebugger.
+
+The native WebView thread establishes Gesher's existing per-monitor-v2 process
+DPI policy before creating its parking window or the first controller. Android
+may create its first Win32 Activity window later; that class initialization
+must not change the process DPI default underneath live WebView2 windows.
+A manifest or earlier caller's established DPI policy remains authoritative.
+Windows rejects incompatible in-process window parenting with
+[`ERROR_INVALID_STATE`](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setparent).
+The real Windows two-controller context fixture covers the late initialization
+order; installed Windowing still requires the complete Java handshake and UI.

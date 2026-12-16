@@ -582,8 +582,9 @@ public final class AndroidKeyStoreContractTest {
     }
 
     /**
-     * Credential confirmation and storage wrapping do not provide per-operation key
-     * authorization. Keys requiring it are refused, never created without the protection.
+     * Gesher has no secure lock screen and no biometric (KeyguardManager.isDeviceSecure() is
+     * false, ADR 0091): keys requiring user authentication are refused as on such a device,
+     * never created without the protection.
      */
     private static void userAuthentication(File pkcs12) throws Exception {
         String biometric = "At least one biometric must be enrolled to create keys requiring user"
@@ -650,36 +651,6 @@ public final class AndroidKeyStoreContractTest {
                 "Authentication qualifiers without authentication are not reported");
     }
 
-    /**
-     * Supply only the cached wrapping-provider result. The actual KeyGenerator,
-     * KeyPairGenerator and KeyStore import contracts must still refuse auth requirements.
-     * No TPM, biometric success or authenticated cryptographic operation is claimed.
-     */
-    private static void userAuthenticationWithWrappedStorage(File dir, File pkcs12) throws Exception {
-        String[] names = {"sMasterKey", "sMasterTried", "sWrapped", "sWrappingKeyMissing"};
-        java.lang.reflect.Field[] fields = new java.lang.reflect.Field[names.length];
-        Object[] previous = new Object[names.length];
-        for (int i = 0; i < names.length; ++i) {
-            fields[i] = AndroidKeyStore.Store.class.getDeclaredField(names[i]);
-            fields[i].setAccessible(true);
-            previous[i] = fields[i].get(null);
-        }
-        File isolated = new File(dir, "auth-refusal/.gesher-keystore");
-        Files.createDirectories(isolated.getParentFile().toPath());
-        try {
-            fields[0].set(null, KeystoreWrap.newMasterKey());
-            fields[1].set(null, true);
-            fields[2].set(null, false);
-            fields[3].set(null, false);
-            AndroidKeyStore.Store.useFileForTesting(isolated);
-            check(AndroidKeyStore.isHardwareBacked(), "Fixture supplies an available wrapping provider");
-            userAuthentication(pkcs12);
-        } finally {
-            for (int i = 0; i < names.length; ++i) fields[i].set(null, previous[i]);
-            AndroidKeyStore.Store.useFileForTesting(new File(dir, ".gesher-keystore"));
-        }
-    }
-
     // --- the store ---------------------------------------------------------------------
 
     private static void writeBytes(DataOutputStream out, byte[] bytes) throws Exception {
@@ -687,33 +658,37 @@ public final class AndroidKeyStoreContractTest {
         out.write(bytes);
     }
 
-    /** A store written by Gesher before authorizations existed (format GKS1). */
+    /** An explicitly authorized historical-policy fixture; unknown GKS1 is tested separately. */
     private static byte[] legacyStore(byte[] aes, byte[] hmac, PrivateKey rsa, Certificate cert, Date created)
             throws Exception {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         DataOutputStream out = new DataOutputStream(bytes);
-        out.writeInt(0x474b5331);
+        out.writeInt(0x474b5334); out.writeLong(11); out.writeLong(22);
         out.writeInt(3);
         out.writeUTF("legacy-aes"); out.writeByte(1); out.writeLong(created.getTime()); out.writeUTF("AES");
-        writeBytes(out, aes); out.writeInt(0);
+        writeBytes(out, aes); out.writeInt(0); out.writeBoolean(true);
+        AndroidKeyStoreSecretKeys.legacy("AES", aes.length * 8, new java.util.UUID(1, 1)).write(out, false);
         out.writeUTF("legacy-hmac"); out.writeByte(1); out.writeLong(created.getTime()); out.writeUTF("HmacSHA256");
-        writeBytes(out, hmac); out.writeInt(0);
+        writeBytes(out, hmac); out.writeInt(0); out.writeBoolean(true);
+        AndroidKeyStoreSecretKeys.legacy("HmacSHA256", hmac.length * 8, new java.util.UUID(2, 2)).write(out, false);
         out.writeUTF("legacy-rsa"); out.writeByte(2); out.writeLong(created.getTime()); out.writeUTF("RSA");
-        writeBytes(out, rsa.getEncoded()); out.writeInt(1); writeBytes(out, cert.getEncoded());
+        writeBytes(out, rsa.getEncoded()); out.writeInt(1); writeBytes(out, cert.getEncoded()); out.writeBoolean(true);
+        AndroidKeyStorePrivateKeys.unrestricted("RSA", AndroidKeyStorePrivateKeys.bits(rsa), ORIGIN_UNKNOWN, new java.util.UUID(3, 3)).write(out, false);
         out.flush();
         return bytes.toByteArray();
     }
 
-    /** A GKS1 store with an AES key and a DSA private key, which older versions accepted. */
+    /** A known-policy pre-encryption store with an AES key and a DSA private key, which older versions accepted. */
     private static byte[] legacyStoreWithDsa(byte[] aes, byte[] dsa, Certificate cert) throws Exception {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         DataOutputStream out = new DataOutputStream(bytes);
-        out.writeInt(0x474b5331);
+        out.writeInt(0x474b5334); out.writeLong(11); out.writeLong(22);
         out.writeInt(2);
         out.writeUTF("kept-aes"); out.writeByte(1); out.writeLong(1_700_000_000_000L); out.writeUTF("AES");
-        writeBytes(out, aes); out.writeInt(0);
+        writeBytes(out, aes); out.writeInt(0); out.writeBoolean(true);
+        AndroidKeyStoreSecretKeys.legacy("AES", aes.length * 8, new java.util.UUID(1, 1)).write(out, false);
         out.writeUTF("legacy-dsa"); out.writeByte(2); out.writeLong(1_700_000_000_000L); out.writeUTF("DSA");
-        writeBytes(out, dsa); out.writeInt(1); writeBytes(out, cert.getEncoded());
+        writeBytes(out, dsa); out.writeInt(1); writeBytes(out, cert.getEncoded()); out.writeBoolean(false);
         out.flush();
         return bytes.toByteArray();
     }
@@ -738,7 +713,7 @@ public final class AndroidKeyStoreContractTest {
         byte[] aes = new byte[16];
         new SecureRandom().nextBytes(aes);
         Files.write(file.toPath(), legacyStoreWithDsa(aes, dsa, source.getCertificate("dsa")));
-        // Main's GKS1 writer's temporary name, left by a writer that died.
+        // Main's known-policy pre-encryption writer's temporary name, left by a writer that died.
         File oldTemporary = new File(file.getParentFile(), ".gesher-keystore.tmp");
         Files.write(oldTemporary.toPath(), new byte[] {1, 2, 3});
         AndroidKeyStore.Store.useFileForTesting(file);
@@ -748,13 +723,13 @@ public final class AndroidKeyStoreContractTest {
                 "An unsupported legacy key does not cost the store its other keys");
         check(!store.containsAlias("legacy-dsa") && !Collections.list(store.aliases()).contains("legacy-dsa"),
                 "An unsupported legacy private key is hidden from apps");
-        check(magic(file) == 0x474b5334 && contains(Files.readAllBytes(file.toPath()), dsa)
+        check(magic(file) == 0x474b5334 && contains(contents(file), dsa)
                         && siblings(file, ".gesher-keystore.unreadable-").length == 0,
                 "The unsupported key stays byte for byte in the rewritten store");
         File[] keptTemporary = siblings(file, ".gesher-keystore.abandoned-");
         check(!oldTemporary.exists() && keptTemporary.length == 1
                         && Arrays.equals(new byte[] {1, 2, 3}, Files.readAllBytes(keptTemporary[0].toPath())),
-                "The GKS1 temporary next to a store is kept under an abandoned name, not deleted");
+                "The known-policy pre-encryption temporary next to a store is kept under an abandoned name, not deleted");
 
         // An app that cannot see the hidden key creates one under the same alias: the hidden
         // key's bytes move to a side store first instead of being lost.
@@ -763,8 +738,8 @@ public final class AndroidKeyStoreContractTest {
                 .setBlockModes(BLOCK_MODE_GCM).setEncryptionPaddings(ENCRYPTION_PADDING_NONE).build());
         generator.generateKey();
         File[] kept = siblings(file, ".gesher-keystore.preserved-");
-        check(store.containsAlias("legacy-dsa") && kept.length == 1 && contains(Files.readAllBytes(kept[0].toPath()), dsa)
-                        && !contains(Files.readAllBytes(file.toPath()), dsa),
+        check(store.containsAlias("legacy-dsa") && kept.length == 1 && contains(contents(kept[0]), dsa)
+                        && !contains(contents(file), dsa),
                 "Replacing a hidden entry kept its key bytes in a side store");
         // Deleting a hidden entry keeps its bytes the same way.
         File other = new File(dir, "dsa-delete/.gesher-keystore");
@@ -773,12 +748,12 @@ public final class AndroidKeyStoreContractTest {
         AndroidKeyStore.Store.useFileForTesting(other);
         keyStore().deleteEntry("legacy-dsa");
         File[] keptAfterDelete = siblings(other, ".gesher-keystore.preserved-");
-        check(keptAfterDelete.length == 1 && contains(Files.readAllBytes(keptAfterDelete[0].toPath()), dsa)
+        check(keptAfterDelete.length == 1 && contains(contents(keptAfterDelete[0]), dsa)
                         && keyStore().containsAlias("kept-aes"),
                 "Deleting a hidden entry kept its key bytes in a side store");
     }
 
-    /** A GKS1 writer that died between deleting the store and renaming its temporary. */
+    /** A known-policy pre-encryption writer that died between deleting the store and renaming its temporary. */
     private static void adoptedLegacyTemporary(File dir, File pkcs12) throws Exception {
         File file = new File(dir, "gks1-temporary/.gesher-keystore");
         Files.createDirectories(file.getParentFile().toPath());
@@ -793,7 +768,7 @@ public final class AndroidKeyStoreContractTest {
         Files.write(temporary.toPath(), legacyStoreWithDsa(aes, dsa, source.getCertificate("dsa")));
         AndroidKeyStore.Store.useFileForTesting(file);
         check(keyStore().containsAlias("kept-aes") && !temporary.exists() && magic(file) == 0x474b5334,
-                "A GKS1 temporary without its store is adopted as the store");
+                "A known-policy pre-encryption temporary without its store is adopted as the store");
     }
 
     /** Keys made before the Application exists do not replace hidden entries' bytes. */
@@ -819,7 +794,7 @@ public final class AndroidKeyStoreContractTest {
         check(store.containsAlias("legacy-dsa") && store.containsAlias("kept-aes"),
                 "Early keys merge into the store once the Application exists, keeping its other keys");
         File[] kept = siblings(file, ".gesher-keystore.preserved-");
-        check(kept.length == 1 && contains(Files.readAllBytes(kept[0].toPath()), dsa),
+        check(kept.length == 1 && contains(contents(kept[0]), dsa),
                 "An early key under a hidden entry's alias kept the hidden key's bytes in a side store: "
                         + Arrays.toString(file.getParentFile().list()));
     }
@@ -862,8 +837,19 @@ public final class AndroidKeyStoreContractTest {
         }
     }
 
-    private static int magic(File file) throws Exception {
+    /** Decode only inside the isolated storage-inspection fixture. */
+    private static byte[] contents(File file) throws Exception {
         byte[] bytes = Files.readAllBytes(file.toPath());
+        if (bytes.length >= 4 && bytes[0] == 'G' && bytes[1] == 'K' && bytes[2] == 'P' && bytes[3] == '1') {
+            var decrypt = AndroidKeyStore.class.getDeclaredMethod("nativeCrypt", byte[].class, boolean.class);
+            decrypt.setAccessible(true);
+            return (byte[]) decrypt.invoke(null, Arrays.copyOfRange(bytes, 4, bytes.length), false);
+        }
+        return bytes;
+    }
+
+    private static int magic(File file) throws Exception {
+        byte[] bytes = contents(file);
         return ((bytes[0] & 0xff) << 24) | ((bytes[1] & 0xff) << 16) | ((bytes[2] & 0xff) << 8) | (bytes[3] & 0xff);
     }
 
@@ -907,9 +893,9 @@ public final class AndroidKeyStoreContractTest {
         Key legacyAes = store.getKey("legacy-aes", null);
         check(legacyAes instanceof SecretKey && !(legacyAes instanceof SecretKeySpec)
                         && legacyAes.getEncoded() == null && legacyAes.getFormat() == null,
-                "A GKS1 secret key becomes an opaque, non-exportable keystore handle");
+                "A known-policy pre-encryption secret key becomes an opaque, non-exportable keystore handle");
         check(magic(file) == 0x474b5334,
-                "Reading a GKS1 store rewrites it once in the current format");
+                "Reading a known-policy pre-encryption store rewrites it once in the current format");
         Cipher newCbc = Cipher.getInstance("AES/CBC/PKCS5Padding");
         newCbc.init(Cipher.DECRYPT_MODE, legacyAes, new javax.crypto.spec.IvParameterSpec(iv));
         check(newCbc.getProvider() instanceof AndroidKeyStore.CryptoOperations
@@ -933,20 +919,20 @@ public final class AndroidKeyStoreContractTest {
                 .getKeySpec((SecretKey) legacyAes, KeyInfo.class);
         check(legacyAesInfo.getOrigin() == ORIGIN_UNKNOWN && legacyAesInfo.getKeySize() == 128
                         && legacyAesInfo.getPurposes() == (PURPOSE_ENCRYPT | PURPOSE_DECRYPT),
-                "A GKS1 AES key reports its legacy authorization");
+                "A known-policy pre-encryption AES key reports its legacy authorization");
         Key legacyHmac = store.getKey("legacy-hmac", null);
-        check(legacyHmac != null && legacyHmac.getEncoded() == null, "A GKS1 HMAC key becomes an opaque handle");
+        check(legacyHmac != null && legacyHmac.getEncoded() == null, "A known-policy pre-encryption HMAC key becomes an opaque handle");
         javax.crypto.Mac newMac = javax.crypto.Mac.getInstance("HmacSHA256");
         newMac.init(legacyHmac);
-        check(Arrays.equals(oldTag, newMac.doFinal(DATA)), "A GKS1 HMAC key computes the same tag through the keystore");
-        rejects(InvalidKeyException.class, "a GKS1 HMAC key with another digest",
+        check(Arrays.equals(oldTag, newMac.doFinal(DATA)), "A known-policy pre-encryption HMAC key computes the same tag through the keystore");
+        rejects(InvalidKeyException.class, "a known-policy pre-encryption HMAC key with another digest",
                 () -> javax.crypto.Mac.getInstance("HmacSHA512").init(legacyHmac));
         PrivateKey legacyRsa = (PrivateKey) store.getKey("legacy-rsa", null);
-        opaque(legacyRsa, "a GKS1 RSA key");
+        opaque(legacyRsa, "a known-policy pre-encryption RSA key");
         KeyInfo legacyInfo = info(legacyRsa);
         check(legacyInfo.getOrigin() == ORIGIN_UNKNOWN
                         && (legacyInfo.getPurposes() & (PURPOSE_SIGN | PURPOSE_DECRYPT)) == (PURPOSE_SIGN | PURPOSE_DECRYPT),
-                "A GKS1 RSA key gets Android's legacy authorization");
+                "A known-policy pre-encryption RSA key gets Android's legacy authorization");
 
         // Another process's view: the same file read again from scratch.
         AndroidKeyStore.Store.useFileForTesting(file);
@@ -1006,311 +992,6 @@ public final class AndroidKeyStoreContractTest {
         check(aliases.equals(Set.of("before-crash", "after-crash")), "Both writes are published");
     }
 
-    /**
-     * The production load and update paths must distinguish unavailable wrapping from
-     * malformed store bytes. Only the cached result of the native wrapping boundary is
-     * supplied here; serialization, AES-GCM, publication and all KeyStore calls are real.
-     */
-    private static void recoverableWrappedStore(File dir, boolean missingKey) throws Exception {
-        String outcome = missingKey ? "NO_KEY under the current identity" : "An unavailable wrapper";
-        String[] names = {"sMasterKey", "sMasterTried", "sWrapped", "sWrappingKeyMissing"};
-        java.lang.reflect.Field[] fields = new java.lang.reflect.Field[names.length];
-        Object[] previous = new Object[names.length];
-        for (int i = 0; i < names.length; ++i) {
-            fields[i] = AndroidKeyStore.Store.class.getDeclaredField(names[i]);
-            fields[i].setAccessible(true);
-            previous[i] = fields[i].get(null);
-        }
-        File file = new File(dir, (missingKey ? "missing-key" : "recoverable-wrap") + "/.gesher-keystore");
-        Files.createDirectories(file.getParentFile().toPath());
-        try {
-            fields[0].set(null, null);
-            fields[1].set(null, true);
-            fields[2].set(null, false);
-            fields[3].set(null, false);
-            AndroidKeyStore.Store.useFileForTesting(file);
-            KeyStore store = keyStore();
-            KeyProtection protection = new KeyProtection.Builder(PURPOSE_ENCRYPT | PURPOSE_DECRYPT)
-                    .setBlockModes(BLOCK_MODE_GCM).setEncryptionPaddings(ENCRYPTION_PADDING_NONE).build();
-            store.setEntry("saved", new KeyStore.SecretKeyEntry(new SecretKeySpec(new byte[16], "AES")),
-                    protection);
-
-            SecretKey master = KeystoreWrap.newMasterKey();
-            byte[] plain = Files.readAllBytes(file.toPath());
-            byte[] envelope = KeystoreWrap.encrypt(plain, master);
-            Files.write(file.toPath(), envelope);
-            File wrapFile = new File(file.getParentFile(), KeystoreWrap.WRAP_FILE);
-            byte[] wrapped = KeystoreWrap.encodeWrapFile(new byte[256]);
-            Files.write(wrapFile.toPath(), wrapped);
-            java.util.Map<File, byte[]> recovery = java.util.Map.of(
-                    new File(file.getParentFile(), ".gesher-keystore.tmp"), plain,
-                    new File(file.getParentFile(), ".gesher-keystore-recovery.tmp"), envelope,
-                    new File(file.getParentFile(), ".gesher-keystore.abandoned-existing"), envelope,
-                    new File(file.getParentFile(), ".gesher-keystore.preserved-existing"), envelope,
-                    new File(file.getParentFile(), ".gesher-keystore.wrap.tmp"), wrapped);
-            for (var entry : recovery.entrySet()) Files.write(entry.getKey().toPath(), entry.getValue());
-
-            // Supply the cached native-boundary result, including NO_KEY for the current
-            // Windows identity. No TPM lookup or Windows identity transition is claimed.
-            fields[3].set(null, missingKey);
-            AndroidKeyStore.Store.useFileForTesting(file);
-            boolean visible = store.containsAlias("saved");
-            check(file.exists() && Arrays.equals(envelope, Files.readAllBytes(file.toPath()))
-                            && wrapFile.exists() && Arrays.equals(wrapped, Files.readAllBytes(wrapFile.toPath()))
-                            && siblings(file, ".gesher-keystore.unreadable-").length == 0,
-                    outcome + " keeps both files in place without resetting or quarantining them");
-            check(!visible, outcome + " does not expose encrypted entries");
-            rejects(java.security.KeyStoreException.class, "A write cannot replace an unavailable wrapped store",
-                    () -> store.setEntry("new", new KeyStore.SecretKeyEntry(new SecretKeySpec(new byte[16], "AES")),
-                            protection));
-            rejects(java.security.KeyStoreException.class, "A delete cannot change an unavailable wrapped store",
-                    () -> store.deleteEntry("saved"));
-            check(Arrays.equals(envelope, Files.readAllBytes(file.toPath()))
-                            && Arrays.equals(wrapped, Files.readAllBytes(wrapFile.toPath()))
-                            && siblings(file, ".gesher-keystore.unreadable-").length == 0,
-                    "Failed writes and deletes preserve the exact envelope and wrapped master key");
-            for (var entry : recovery.entrySet()) {
-                check(entry.getKey().exists() && Arrays.equals(entry.getValue(), Files.readAllBytes(entry.getKey().toPath())),
-                        outcome + " preserves recovery bytes at " + entry.getKey().getName());
-            }
-
-            // A legacy writer can leave only its temporary. Adoption must establish
-            // that the resulting active store can be read before deleting other
-            // recovery files: this envelope still cannot be unwrapped here.
-            File legacy = new File(file.getParentFile(), ".gesher-keystore.tmp");
-            Files.write(legacy.toPath(), envelope);
-            Files.delete(file.toPath());
-            AndroidKeyStore.Store.useFileForTesting(file);
-            check(!store.containsAlias("saved"),
-                    outcome + " does not expose entries from an adopted envelope");
-            check(!legacy.exists() && file.exists()
-                            && Arrays.equals(envelope, Files.readAllBytes(file.toPath()))
-                            && Arrays.equals(wrapped, Files.readAllBytes(wrapFile.toPath()))
-                            && siblings(file, ".gesher-keystore.unreadable-").length == 0,
-                    outcome + " adopts legacy bytes without resetting or quarantining the envelope");
-            rejects(java.security.KeyStoreException.class, "An unavailable adopted store cannot be overwritten",
-                    () -> store.setEntry("new", new KeyStore.SecretKeyEntry(new SecretKeySpec(new byte[16], "AES")),
-                            protection));
-            rejects(java.security.KeyStoreException.class, "An unavailable adopted store cannot be deleted",
-                    () -> store.deleteEntry("saved"));
-            check(Arrays.equals(envelope, Files.readAllBytes(file.toPath()))
-                            && Arrays.equals(wrapped, Files.readAllBytes(wrapFile.toPath())),
-                    "Failed updates preserve the adopted envelope and wrapped master key");
-            for (var entry : recovery.entrySet()) {
-                if (entry.getKey().equals(legacy)) continue;  // atomically adopted above
-                check(entry.getKey().exists() && Arrays.equals(entry.getValue(), Files.readAllBytes(entry.getKey().toPath())),
-                        outcome + " preserves recovery bytes after legacy adoption at " + entry.getKey().getName());
-            }
-
-            // Supply a later successful unwrap with the original master, then discard the
-            // snapshot so the production loader must recover the original on-disk entries.
-            fields[0].set(null, master);
-            fields[3].set(null, false);
-            AndroidKeyStore.Store.useFileForTesting(file);
-            check(store.containsAlias("saved") && !store.containsAlias("new"),
-                    "A fresh load after wrapping recovers reads the original entries");
-            SecretKey key = (SecretKey) store.getKey("saved", null);
-            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-            cipher.init(Cipher.ENCRYPT_MODE, key);
-            byte[] sealed = cipher.doFinal(DATA);
-            cipher.init(Cipher.DECRYPT_MODE, key, new javax.crypto.spec.GCMParameterSpec(128, cipher.getIV()));
-            check(Arrays.equals(DATA, cipher.doFinal(sealed)), "The recovered key remains usable");
-            store.setEntry("after-recovery", new KeyStore.SecretKeyEntry(new SecretKeySpec(new byte[32], "AES")),
-                    protection);
-            AndroidKeyStore.Store.useFileForTesting(file);
-            check(store.containsAlias("saved") && store.containsAlias("after-recovery"),
-                    "Updates after recovery preserve the original entry across a fresh load");
-            store.deleteEntry("saved");
-            AndroidKeyStore.Store.useFileForTesting(file);
-            check(!store.containsAlias("saved") && store.containsAlias("after-recovery")
-                            && magic(file) == KeystoreWrap.MAGIC_ENVELOPE
-                            && Arrays.equals(wrapped, Files.readAllBytes(wrapFile.toPath())),
-                    "An explicit alias deletion succeeds after recovery without resetting the wrapped store");
-        } finally {
-            for (int i = 0; i < names.length; ++i) fields[i].set(null, previous[i]);
-            AndroidKeyStore.Store.useFileForTesting(new File(dir, ".gesher-keystore"));
-        }
-    }
-
-    /** Real wrap-file publication must not replace either a recovery or an active candidate. */
-    private static void wrapPublicationPreservesCandidates(File dir) throws Exception {
-        java.lang.reflect.Method publish = AndroidKeyStore.Store.class.getDeclaredMethod(
-                "writeWrapFile", File.class, byte[].class);
-        publish.setAccessible(true);
-        File parent = new File(dir, "wrap-publication");
-        Files.createDirectories(parent.toPath());
-        File active = new File(parent, KeystoreWrap.WRAP_FILE);
-        File temporary = new File(active.getPath() + ".tmp");
-        byte[] original = KeystoreWrap.encodeWrapFile(new byte[256]);
-        byte[] replacement = new byte[256];
-        Arrays.fill(replacement, (byte) 0x5a);
-        try (java.io.FileOutputStream lock = new java.io.FileOutputStream(new File(parent,
-                        ".gesher-keystore.lock"), true);
-                java.nio.channels.FileLock ignored = lock.getChannel().lock()) {
-            Files.write(temporary.toPath(), original);
-            check(!(Boolean) publish.invoke(null, active, replacement)
-                            && !active.exists() && temporary.exists()
-                            && Arrays.equals(original, Files.readAllBytes(temporary.toPath())),
-                    "Wrap publication refuses to truncate the original GKW1 recovery temporary");
-            Files.move(temporary.toPath(), active.toPath());
-            check(!(Boolean) publish.invoke(null, active, replacement)
-                            && Arrays.equals(original, Files.readAllBytes(active.toPath()))
-                            && Arrays.equals(KeystoreWrap.encodeWrapFile(replacement),
-                                    Files.readAllBytes(temporary.toPath())),
-                    "Wrap publication preserves an active GKW1 and retains its unpublished candidate");
-        }
-    }
-
-    /** Supplies only native wrapping; file discovery, caching and publication stay production code. */
-    private static final class WrappingBoundary implements AndroidKeyStore.Store.MasterKeyWrapping {
-        int opens, wraps, unwraps, statuses;
-        byte[] wrapped = new byte[256];
-        byte[] raw;
-        boolean missing;
-
-        WrappingBoundary() { Arrays.fill(wrapped, (byte) 0x6b); }
-
-        AndroidKeyStore.Store.MasterKeyWrapping open() { opens++; return this; }
-
-        @Override public byte[] wrap(String pkg, byte[] plain) {
-            wraps++;
-            raw = plain.clone();
-            return wrapped.clone();
-        }
-
-        @Override public byte[] unwrap(String pkg, byte[] value) {
-            unwraps++;
-            return missing || raw == null || !Arrays.equals(value, wrapped) ? null : raw.clone();
-        }
-
-        @Override public int keyStatus(String pkg) {
-            statuses++;
-            return missing ? com.gesher.server.WindowsKeyWrap.NO_KEY
-                    : com.gesher.server.WindowsKeyWrap.READY;
-        }
-    }
-
-    private static void resetMaster(java.lang.reflect.Field[] fields) throws Exception {
-        fields[0].set(null, null);
-        fields[1].set(null, false);
-        fields[2].set(null, false);
-        fields[3].set(null, false);
-    }
-
-    private static void masterKeyAcquisition(File dir) throws Exception {
-        String[] names = {"sMasterKey", "sMasterTried", "sWrapped", "sWrappingKeyMissing"};
-        java.lang.reflect.Field[] fields = new java.lang.reflect.Field[names.length];
-        Object[] previous = new Object[names.length];
-        for (int i = 0; i < names.length; ++i) {
-            fields[i] = AndroidKeyStore.Store.class.getDeclaredField(names[i]);
-            fields[i].setAccessible(true);
-            previous[i] = fields[i].get(null);
-        }
-        String pkg = "com.gesher.keystore.fixture";
-        File file = new File(dir, "master-acquisition/.gesher-keystore");
-        Files.createDirectories(file.getParentFile().toPath());
-        File wrap = new File(file.getParentFile(), KeystoreWrap.WRAP_FILE);
-        File temporary = new File(wrap.getPath() + ".tmp");
-        KeyProtection protection = new KeyProtection.Builder(PURPOSE_ENCRYPT | PURPOSE_DECRYPT)
-                .setBlockModes(BLOCK_MODE_GCM).setEncryptionPaddings(ENCRYPTION_PADDING_NONE).build();
-        try {
-            resetMaster(fields);
-            fields[1].set(null, true); // create the initial plain store without native wrapping
-            AndroidKeyStore.Store.useFileForTesting(file);
-            KeyStore store = keyStore();
-            store.setEntry("saved", new KeyStore.SecretKeyEntry(new SecretKeySpec(new byte[16], "AES")),
-                    protection);
-            byte[] plain = Files.readAllBytes(file.toPath());
-            SecretKey originalMaster = KeystoreWrap.newMasterKey();
-            byte[] envelope = KeystoreWrap.encrypt(plain, originalMaster);
-            byte[] originalWrap = KeystoreWrap.encodeWrapFile(new byte[256]);
-            Files.write(file.toPath(), envelope);
-            Files.write(temporary.toPath(), originalWrap);
-            resetMaster(fields);
-            WrappingBoundary boundary = new WrappingBoundary();
-
-            check(!AndroidKeyStore.Store.isHardwareBacked(file, pkg, boundary::open)
-                            && boundary.opens == 0,
-                    "Metadata before loading an existing GKSE never creates a replacement master key");
-            check(AndroidKeyStore.Store.masterKey(file.getParentFile(), pkg, false, boundary::open) == null
-                            && boundary.opens == 0 && boundary.wraps == 0,
-                    "Loading GKSE without its active wrap fails before the native wrapping boundary");
-            AndroidKeyStore.Store.useFileForTesting(file);
-            check(!store.containsAlias("saved") && !wrap.exists()
-                            && Arrays.equals(envelope, Files.readAllBytes(file.toPath()))
-                            && Arrays.equals(originalWrap, Files.readAllBytes(temporary.toPath()))
-                            && siblings(file, ".gesher-keystore.unreadable-").length == 0,
-                    "A missing active GKW1 preserves the encrypted store and its original recovery temporary");
-            rejects(java.security.KeyStoreException.class,
-                    "An encrypted store missing its active wrap cannot be overwritten",
-                    () -> store.setEntry("new", new KeyStore.SecretKeyEntry(new SecretKeySpec(new byte[16], "AES")),
-                            protection));
-            check(Arrays.equals(envelope, Files.readAllBytes(file.toPath()))
-                            && Arrays.equals(originalWrap, Files.readAllBytes(temporary.toPath())),
-                    "A rejected update preserves both missing-wrap recovery files");
-
-            try (java.io.FileOutputStream lock = new java.io.FileOutputStream(new File(
-                            file.getPath() + ".lock"), true);
-                    java.nio.channels.FileLock ignored = lock.getChannel().lock()) {
-                resetMaster(fields);
-                Files.write(file.toPath(), plain);
-                check(AndroidKeyStore.Store.masterKey(file.getParentFile(), pkg, true, boundary::open) == null
-                                && boundary.opens == 0
-                                && Arrays.equals(originalWrap, Files.readAllBytes(temporary.toPath())),
-                        "A wrapping recovery candidate prevents fresh initialization even beside a plain store");
-                Files.delete(temporary.toPath()); // isolated fixture: exercise the envelope-only case next
-                Files.write(file.toPath(), envelope);
-                resetMaster(fields);
-                check(AndroidKeyStore.Store.masterKey(file.getParentFile(), pkg, true, boundary::open) == null
-                                && boundary.opens == 0 && !wrap.exists() && !temporary.exists(),
-                        "An existing GKSE cannot receive a replacement master even without a recovery sidecar");
-
-                Files.write(file.toPath(), plain);
-                resetMaster(fields);
-                check(!AndroidKeyStore.Store.isHardwareBacked(file, pkg, boundary::open)
-                                && boundary.opens == 0,
-                        "Plain-store metadata does not initialize wrapping or prevent a later upgrade");
-                SecretKey master = AndroidKeyStore.Store.masterKey(file.getParentFile(), pkg, true, boundary::open);
-                check(master != null && boundary.opens == 1 && boundary.wraps == 1 && boundary.unwraps == 0
-                                && Arrays.equals(master.getEncoded(), boundary.raw)
-                                && Arrays.equals(boundary.wrapped, KeystoreWrap.decodeWrapFile(Files.readAllBytes(wrap.toPath())))
-                                && !temporary.exists(),
-                        "The locked writer initializes one master and publishes a complete GKW1 for a plain store");
-            }
-            AndroidKeyStore.Store.useFileForTesting(file);
-            store.setEntry("after-upgrade", new KeyStore.SecretKeyEntry(new SecretKeySpec(new byte[32], "AES")),
-                    protection);
-            check(magic(file) == KeystoreWrap.MAGIC_ENVELOPE && store.containsAlias("saved")
-                            && store.containsAlias("after-upgrade"),
-                    "A successful wrapping initialization still upgrades the production plaintext store without losing entries");
-            resetMaster(fields);
-            check(AndroidKeyStore.Store.masterKey(file.getParentFile(), pkg, false, boundary::open) != null
-                            && boundary.wraps == 1 && boundary.unwraps == 1,
-                    "Reloading an existing GKW1 unwraps its master without generating another one");
-            AndroidKeyStore.Store.useFileForTesting(file);
-            check(store.containsAlias("saved") && store.containsAlias("after-upgrade"),
-                    "The upgraded encrypted store is readable with the original master after a fresh load");
-
-            byte[] savedStore = Files.readAllBytes(file.toPath());
-            byte[] savedWrap = Files.readAllBytes(wrap.toPath());
-            Files.write(temporary.toPath(), savedWrap);
-            resetMaster(fields);
-            boundary.missing = true;
-            check(AndroidKeyStore.Store.masterKey(file.getParentFile(), pkg, false, boundary::open) == null
-                            && boundary.statuses == 1 && boundary.wraps == 1,
-                    "The actual NO_KEY acquisition path never falls back to creating a new master");
-            AndroidKeyStore.Store.useFileForTesting(file);
-            check(!store.containsAlias("saved")
-                            && Arrays.equals(savedStore, Files.readAllBytes(file.toPath()))
-                            && Arrays.equals(savedWrap, Files.readAllBytes(wrap.toPath()))
-                            && Arrays.equals(savedWrap, Files.readAllBytes(temporary.toPath())),
-                    "NO_KEY from the native boundary preserves the store, active GKW1 and recovery GKW1");
-        } finally {
-            for (int i = 0; i < names.length; ++i) fields[i].set(null, previous[i]);
-            AndroidKeyStore.Store.useFileForTesting(new File(dir, ".gesher-keystore"));
-        }
-    }
-
     // --- processes ---------------------------------------------------------------------
 
     private static void writer(File file, String prefix, int count) throws Exception {
@@ -1342,6 +1023,7 @@ public final class AndroidKeyStoreContractTest {
 
     public static void main(String[] args) throws Exception {
         System.load(args[0]);
+        System.setProperty("java.boot.class.path", new File(new File(args[0]).getParentFile(), "gesher-app.jar").getAbsolutePath());
         install();
         switch (args[1]) {
             case "contracts" -> {
@@ -1357,7 +1039,6 @@ public final class AndroidKeyStoreContractTest {
                 symmetricOperations();
                 usageCounts(dir);
                 userAuthentication(pkcs12);
-                userAuthenticationWithWrappedStorage(dir, pkcs12);
                 // The same keys and authorizations after a restart (a fresh read of the file).
                 AndroidKeyStore.Store.useFileForTesting(new File(dir, ".gesher-keystore"));
                 KeyInfo restarted = info(keyStore().getKey("rsa-sign", null));
@@ -1370,10 +1051,6 @@ public final class AndroidKeyStoreContractTest {
                 adoptedLegacyTemporary(dir, pkcs12);
                 earlyKeysKeepHiddenEntries(dir, pkcs12);
                 abandonedTemporaries(dir);
-                recoverableWrappedStore(dir, true);
-                recoverableWrappedStore(dir, false);
-                wrapPublicationPreservesCandidates(dir);
-                masterKeyAcquisition(dir);
                 System.out.println("AndroidKeyStoreContractTest passed: " + checks + " checks");
             }
             case "writer" -> writer(new File(args[2]), args[3], Integer.parseInt(args[4]));

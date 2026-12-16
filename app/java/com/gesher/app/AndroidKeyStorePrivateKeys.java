@@ -8,7 +8,6 @@ import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyInfo;
 import android.security.keystore.KeyProperties;
 import android.security.keystore.KeyProtection;
-import android.security.keystore.KeyStoreCryptoOperation;
 
 import com.gesher.app.AndroidKeyStoreSecretKeys.Authorization;
 
@@ -68,17 +67,6 @@ import static android.security.keystore.KeyProperties.*;
  */
 final class AndroidKeyStorePrivateKeys {
     private AndroidKeyStorePrivateKeys() {}
-
-    private static final SecureRandom HANDLE_RANDOM = new SecureRandom();
-
-    /** A fresh non-zero operation handle so a CryptoObject's getOpId() works (ADR 0099). */
-    static long newHandle() {
-        long h;
-        do {
-            h = HANDLE_RANDOM.nextLong();
-        } while (h == 0);
-        return h;
-    }
 
     private static final String[] ALL_DIGESTS = {
         DIGEST_NONE, DIGEST_MD5, DIGEST_SHA1, DIGEST_SHA224, DIGEST_SHA256, DIGEST_SHA384, DIGEST_SHA512
@@ -321,10 +309,7 @@ final class AndroidKeyStorePrivateKeys {
 
     // --- Signature -------------------------------------------------------------------
 
-    abstract static class KeystoreSignature extends SignatureSpi implements KeyStoreCryptoOperation {
-        private final long operationHandle = newHandle();
-        @Override public long getOperationHandle() { return operationHandle; }
-
+    abstract static class KeystoreSignature extends SignatureSpi {
         private final String name;
         private final String keyAlgorithm;
         private final String digest;
@@ -461,10 +446,7 @@ final class AndroidKeyStorePrivateKeys {
 
     // --- Cipher ----------------------------------------------------------------------
 
-    abstract static class RsaCipher extends CipherSpi implements KeyStoreCryptoOperation {
-        private final long operationHandle = newHandle();
-        @Override public long getOperationHandle() { return operationHandle; }
-
+    abstract static class RsaCipher extends CipherSpi {
         private final String transformation;
         private final String padding;
         private final String oaepDigest;  // null: from OAEPParameterSpec, else SHA-1

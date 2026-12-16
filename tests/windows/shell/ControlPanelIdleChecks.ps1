@@ -1,6 +1,7 @@
 param([string] $PanelPath = (Join-Path $PSScriptRoot '../../../tools/package/gesher-control-panel.ps1'))
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'ControlCenterSource.ps1')
 & (Join-Path $PSScriptRoot 'ControlPanelIdleCounterChecks.ps1') -FixturePath $PSCommandPath
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
 $nativeCompile = [Diagnostics.Stopwatch]::StartNew()
@@ -13,9 +14,10 @@ Write-Host "Panel native helper compile_ms=$($nativeCompile.ElapsedMilliseconds)
 # Only application-list parsing/rendering and unrelated heartbeat duties are
 # declared boundaries; their existing action/update/request gates still run.
 $tokens = $null; $errors = $null
-$ast = [Management.Automation.Language.Parser]::ParseFile([IO.Path]::GetFullPath($PanelPath), [ref]$tokens, [ref]$errors)
+$ast = [Management.Automation.Language.Parser]::ParseInput((Get-ControlCenterSource $PanelPath), [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors | Out-String) }
-foreach ($name in 'Get-FileStamp','Get-StateStamp','Get-AppFilesStamp','Get-DeviceStatus',
+foreach ($name in 'Sync-PrivateDesktopState', 'Get-PrivateDeviceStatus', 'Get-PublicAppStamp',
+        'Get-FileStamp','Get-StateStamp','Get-AppFilesStamp','Get-DeviceStatus',
         'Test-PanelMetadataVisible','Request-PanelMetadataRefresh','Update-PanelMetadataWatch',
         'Invoke-PanelMetadataVisibilityChanged','Invoke-PanelMetadataActivated','Initialize-PanelMetadata',
         'Close-PanelMetadata','Refresh-Dashboard','Invoke-LiveRefreshTick','Invoke-PanelHeartbeat') {
@@ -129,6 +131,9 @@ function Write-Fixture([string] $Path, [string] $Value) {
 $temporary = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [IO.Path]::GetTempPath() }
 $fixture = Join-Path $temporary ('control-panel-idle-' + [guid]::NewGuid().ToString('N'))
 $root = Join-Path $fixture 'runtime'
+$here = Join-Path $fixture 'absent-native-client'
+$script:PrivateDesktop = $false
+$script:PublicShellRoot = Join-Path $root 'public-shell'
 $script:PackagesPath = Join-Path $root 'data/system/packages.list'
 $script:AppWindowsFile = Join-Path $root 'app-windows.list'
 $script:Scans = @{ State = 0; Apps = 0; Process = 0; List = 0 }

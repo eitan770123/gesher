@@ -46,6 +46,16 @@ public final class CameraSourceService extends Binder {
         /** The chosen label's index, {@link IntentChooser#UNAVAILABLE} or another negative (cancel). */
         int ask(String requester, String title, String[] labels, BooleanSupplier active);
 
+        /**
+         * {@link #ask} owned by the window of the app in process {@code ownerPid}. The app's
+         * thread waits for the answer (a legacy startPreview, a Camera2 open), so the question
+         * has to open over the app: behind it, the app looks frozen and the user closes it.
+         */
+        default int ask(String requester, String title, String[] labels, int ownerPid,
+                BooleanSupplier active) {
+            return ask(requester, title, labels, active);
+        }
+
         /** The selected file's Windows path, or null when the user cancels. */
         String pick(String title, int ownerPid, BooleanSupplier active) throws IOException;
 
@@ -73,9 +83,14 @@ public final class CameraSourceService extends Binder {
 
         @Override public int ask(String requester, String title, String[] labels,
                 BooleanSupplier active) {
+            return ask(requester, title, labels, 0, active);
+        }
+
+        @Override public int ask(String requester, String title, String[] labels, int ownerPid,
+                BooleanSupplier active) {
             boolean[] enabled = new boolean[labels.length];
             java.util.Arrays.fill(enabled, true);
-            return IntentChooser.HOST.choose(requester, title, labels, enabled, active);
+            return IntentChooser.HOST.choose(requester, title, labels, enabled, ownerPid, active);
         }
 
         @Override public String pick(String title, int ownerPid, BooleanSupplier active)
@@ -90,7 +105,7 @@ public final class CameraSourceService extends Binder {
             if (DocumentPicker.blockedAndroidDirectory(file)) {
                 throw new IOException("Android data/obb is not selectable");
             }
-            if (!WindowsHost.isLocalDocument(Zygote.windowsPath(file.getPath()))) {
+            if (!WindowsHost.isLocalDocument(DesktopFiles.windows(file))) {
                 throw new IOException("the selected file is not available locally");
             }
             return file;
@@ -98,7 +113,7 @@ public final class CameraSourceService extends Binder {
 
         @Override public CameraImageSource.Framing frame(String title, File file, int frameWidth,
                 int frameHeight, int ownerPid, BooleanSupplier active) {
-            float[] result = WindowsHost.frameCameraImage(title, Zygote.windowsPath(file.getPath()),
+            float[] result = WindowsHost.frameCameraImage(title, DesktopFiles.windows(file),
                     frameWidth, frameHeight, ownerPid, active);
             if (result == null) return CameraImageSource.Framing.DEFAULT;
             if (result.length < 3) return null;
@@ -203,7 +218,8 @@ public final class CameraSourceService extends Binder {
         if (physical) {
             if (!mUi.available()) return new Answer(CameraImageSource.Selection.CAMERA, null);
             int index = mUi.ask(requester, text("camera_source_title"),
-                    new String[] {text("camera_source_camera"), text("camera_source_image")}, active);
+                    new String[] {text("camera_source_camera"), text("camera_source_image")}, pid,
+                    active);
             // No dialog on this desktop: the camera, as without the setting.
             if (index == IntentChooser.UNAVAILABLE || index == 0) {
                 return new Answer(CameraImageSource.Selection.CAMERA, null);
@@ -245,7 +261,10 @@ public final class CameraSourceService extends Binder {
     static boolean isImage(File file) {
         byte[] h = new byte[12];
         int n = 0;
-        try (InputStream in = new java.io.FileInputStream(file)) {
+        try (InputStream in = DesktopFiles.enabled()
+                ? new ParcelFileDescriptor.AutoCloseInputStream(ParcelFileDescriptor.adoptFd(
+                        DesktopFiles.open(file, ParcelFileDescriptor.MODE_READ_ONLY)))
+                : new java.io.FileInputStream(file)) {
             int r;
             while (n < h.length && (r = in.read(h, n, h.length - n)) > 0) n += r;
         } catch (IOException e) {
@@ -280,6 +299,8 @@ public final class CameraSourceService extends Binder {
         try {
             Answer answer = answer(pid, uid, cameraId, physical, frameWidth, frameHeight);
             ParcelFileDescriptor image = answer.image == null ? null
+                    : DesktopFiles.enabled() ? ParcelFileDescriptor.adoptFd(
+                            DesktopFiles.open(answer.image, ParcelFileDescriptor.MODE_READ_ONLY))
                     : ParcelFileDescriptor.open(answer.image, ParcelFileDescriptor.MODE_READ_ONLY);
             reply.writeNoException();
             reply.writeInt(answer.kind);

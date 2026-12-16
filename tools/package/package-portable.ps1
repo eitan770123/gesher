@@ -64,13 +64,20 @@ foreach ($line in [IO.File]::ReadAllLines((Join-Path $packageDir 'gesher.iss')))
         $fields[$key] = $value
     }
     if ($fields.ContainsKey('Languages') -and $fields.Languages -cne 'en') { continue }
+    # These exact Source/Flags pairs are extracted only by Setup. They have no
+    # portable destination; other dontcopy entries still require review.
+    if ($fields.Count -eq 2 -and $fields.ContainsKey('Source') -and
+        $fields.ContainsKey('Flags') -and $fields.Flags -ceq 'dontcopy' -and
+        $fields.Source -cin @('{#BuildDir}\protected-runtime-setup.exe', 'gesher-standalone-retirement.ps1')) { continue }
     if (-not $fields.ContainsKey('Source') -or -not $fields.ContainsKey('DestDir') -or
         $fields.DestDir -notmatch '^\{app\}(\\[^{}]*)?$') { throw "Unsupported installer file destination: $line" }
     $destination = $fields.DestDir.Substring(5).TrimStart('\').Replace('\', '/')
     if ($destination.Split('/') -contains '..') { throw 'Installer file destination escapes the runtime.' }
     $flags = @()
     if ($fields.ContainsKey('Flags')) { $flags = @($fields.Flags.Split(' ') | Where-Object { $_ }) }
-    if (@($flags | Where-Object { $_ -notin @('ignoreversion', 'recursesubdirs') }).Count) { throw "Unsupported installer file flags: $($fields.Flags)" }
+    # overwritereadonly applies only to Setup replacing an existing file.
+    # The portable archive always stages a new tree, never an in-place update.
+    if (@($flags | Where-Object { $_ -notin @('ignoreversion', 'recursesubdirs', 'overwritereadonly') }).Count) { throw "Unsupported installer file flags: $($fields.Flags)" }
     $sourceRoot = $packageDir
     $relative = $fields.Source
     if ($relative.StartsWith('{#BuildDir}\', [StringComparison]::Ordinal)) {

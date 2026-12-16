@@ -4,8 +4,11 @@ Gesher can load the unmodified official microG Services, Companion and Services
 Framework Proxy APKs as optional system addons. The integration includes real
 authenticator delegation, protected account storage, runtime permissions and
 checks on application Binder callers. It remains an experimental, single-user
-Windows runtime. Android API checks do not provide an operating-system sandbox
-for arbitrary APK or native code.
+Windows runtime. Installed device commands use per-package Windows AppContainers
+and the separate service-owned private runtime described in [sandbox.md](sandbox.md).
+An explicitly unisolated application has the desktop user's full access;
+standalone desktop-identity execution does not provide protection from same-user
+Windows malware. Installed-runtime qualification limits are recorded there.
 
 Single-process stand-in services keep account changes in memory for that
 process. They neither open nor migrate the device's protected or legacy account
@@ -61,7 +64,7 @@ The helper verifies the expected manifest package, signed APK contents and
 official signer offline before replacing any supplied slot. It stages files as
 `system/priv-app/<package>/base.apk` under the selected profile and writes
 `microg.enabled`. Startup verifies the fixed slots again before parsing/loading
-their application code; an unexpected or modified APK stops startup. As the
+their application code. In standalone mode an unexpected or modified APK stops startup. As the
 package manager does for a system package, startup then keeps each addon's native
 libraries for its best ABI in `system/priv-app/<package>/lib/<isa>` (its
 `nativeLibraryDir`, with `primaryCpuAbi`), so other processes that load its code,
@@ -73,7 +76,18 @@ does not use that directory: the addon then runs without its native libraries
 (Dynamite modules fail to load) until a later startup prepares them. `-Remove`
 deletes these extracted libraries too.
 
-The normal launcher uses `%LOCALAPPDATA%/Gesher` and enables
+The installed protected runtime reads the marker and the three fixed slots
+as the desktop user on each persistent boot. The service copies only bounded,
+regular, single-link APKs into private staging. The system server verifies the
+copies in fresh private package code directories before activating them.
+It prepares their native libraries there, leaving the system image read-only.
+An invalid staged addon is rejected and logged. Without a verified, selected
+GmsCore the private server leaves the integration off. It ignores desktop
+environment overrides and does not import permission grants from the staging
+directory. While running, Control Center reads the server's actual addon state.
+While stopped it shows the configuration for the next boot.
+
+The standalone launcher uses `%LOCALAPPDATA%/Gesher` and enables
 `GESHER_MICROG_SPOOF=1` when that profile's marker exists. An explicit environment
 value, including `0`, takes precedence. The helper's `-ProfileRoot` and
 `-RuntimeDir` support an isolated test harness; the harness must launch the same
@@ -290,7 +304,13 @@ callers fail closed. Job callbacks and persisted records check installed UID/cod
 identity, including when a pending service connection finally delivers job
 parameters after an APK update.
 
-Content observers require URI read access at registration and delivery;
+Content observers use the provider's access gate at registration and delivery:
+the provider owner, an exported provider's read/write/path permission, or any
+active URI grant from that provider (including write-only access). Observation
+does not grant read or write access to additional content. Each delivery rechecks
+the current package identity and provider/grant access, including revocation
+between callbacks. Apps targeting below API 26 may observe an authority before
+its provider exists; a present provider's refusal is still enforced.
 `notifyChange` validates caller attribution and write access for the entire URI
 batch before dispatch. Network-sync notifications retain the original notifier's
 identity and account visibility when deferred, rather than inheriting the
@@ -494,6 +514,12 @@ Caller flags and claimed package names cannot supply silent-install authority.
 Stale installer sessions release their quota, and callback registrations use
 Binder identity and death cleanup.
 
+Staging permits 8 GiB per APK/file and 32 GiB per session, with at most four
+sessions per owner, 16 sessions overall and 16 active writers. Thus staged data
+can reach 128 GiB for one owner or 512 GiB across owners. These are upper bounds,
+not disk-space reservations; full-volume I/O still fails normally. Streams use
+64 KiB buffers, and the separate 64 MiB dex-metadata limit remains unchanged.
+
 The Android FileBridge protocol uses a small server-only Windows named-pipe JNI
 library. Its actual pipe handles survive Binder transfer. A process-local socket
 descriptor did not. Cancellation uses repeated nonblocking CancelIoEx calls while
@@ -668,10 +694,9 @@ the caller's final receiver after garbage collection.
   publication was not observed in MCS within 40 seconds; a retry on that same
   unchanged connection succeeded. Its cause remains unresolved, so the measured
   passes do not establish reliable long-term delivery.
-- Gesher does not place APK processes in a Windows OS sandbox. APK/native code
-  runs with the Windows user's host privileges and can access host resources or
-  execute outside these Android service checks. Durable Android UIDs and DPAPI
-  protect the implemented API/storage paths; they do not isolate hostile code
-  running as that same Windows user. Use trusted APKs and test accounts for this
-  integration. Personal credentials are not an established supported deployment.
-  Per-app AppContainer isolation is in development ([sandbox.md](sandbox.md)).
+- Installed device launches use per-package AppContainers and service-owned data
+  ([sandbox.md](sandbox.md)). Explicitly unisolated apps have desktop-user
+  privileges; standalone desktop-identity execution does not protect private
+  data from same-user Windows malware. This microG integration remains
+  experimental: its account/network and installed-runtime qualification limits
+  above still apply. Use trusted APKs and test accounts while evaluating it.

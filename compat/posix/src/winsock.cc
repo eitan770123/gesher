@@ -8,6 +8,7 @@
 #include <netioapi.h>
 #include <windns.h>
 #include <tlhelp32.h>
+#include <gesher/binder_endpoint.h>
 
 #include <errno.h>
 #include <stdio.h>
@@ -17,17 +18,44 @@
 #include <pthread.h>
 
 #include <mutex>
+#include <algorithm>
 #include <atomic>
 #include <new>
+#include <optional>
 #include <vector>
 
 #include "internal.h"
 #include "ipv4_broadcast.h"
 #include "netlink_internal.h"
 #include "socket_internal.h"
+#include "socket_shared.h"
 #include "socket_user_copy.h"
+#include "../../binder/loopback_relay.h"
+#include "../../binder/native_name_resolution.h"
+#include "../../binder/raw_dns_wire.h"
+#if __has_include(<gesher/fork.h>)
+#include <gesher/fork.h>
+#endif
+
+namespace gesher { void WakePollers(); }
 
 namespace gesher::ws {
+#ifdef GESHER_FORK_LOCK
+namespace {
+// Process-local queues and their owner thread cannot be cloned as a live TCP
+// connection. Descriptor locks precede this guard, blocking new publication.
+bool RelayForkReady(void*) { return loopback_relay::TryLockForkGate(); }
+void RelayForkRelease(void*) { loopback_relay::UnlockForkGate(); }
+void RelayForkChild(void*) { loopback_relay::ResetForkGateAfterChild(); }
+void* RelayForkIdentity() { static int identity; return &identity; }
+const ForkLockOps relay_fork_ops{RelayForkReady, RelayForkRelease, RelayForkChild};
+struct RelayForkRegistration {
+  RelayForkRegistration() {
+    RegisterForkLock(kForkOrderLeaf, "loopback relay workers", RelayForkIdentity, &relay_fork_ops);
+  }
+} relay_fork_registration;
+}  // namespace
+#endif
 bool CopyFromUser(void* destination, const void* source, size_t size) {
   return usercopy::From(destination, source, size);
 }
@@ -290,6 +318,385 @@ bool Startup() {
   return true;
 }
 
+namespace {
+std::shared_ptr<loopback_relay::DatagramClient> Datagram(const std::shared_ptr<SocketDescription>& description) {
+  if (!description) return {};
+  std::lock_guard lock(description->error_mutex);
+  return description->datagram_relay;
+}
+std::shared_ptr<loopback_relay::Client> Relay(const std::shared_ptr<SocketDescription>& description) {
+  if (!description) return {};
+  std::lock_guard lock(description->error_mutex);
+  return description->relay;
+}
+bool RelayEndpoint(const Address& address, loopback_relay::Endpoint* result) {
+  sockaddr_storage native{}; int size = 0;
+  if (!ToWin(address, &native, &size)) return false;
+  *result = {};
+  if (native.ss_family == AF_INET) {
+    const auto& value = *reinterpret_cast<const sockaddr_in*>(&native);
+    result->family = 4; result->port = ntohs(value.sin_port);
+    memcpy(result->address, &value.sin_addr, 4);
+  } else if (native.ss_family == AF_INET6) {
+    const auto& value = *reinterpret_cast<const sockaddr_in6*>(&native);
+    result->family = 6; result->port = ntohs(value.sin6_port); result->scope = value.sin6_scope_id;
+    memcpy(result->address, &value.sin6_addr, 16);
+  } else return false;
+  return true;
+}
+bool RelayAddress(const loopback_relay::Endpoint& endpoint, Address* result) {
+  if (endpoint.family == 4) {
+    sockaddr_in value{}; value.sin_family = AF_INET; value.sin_port = htons(endpoint.port);
+    memcpy(&value.sin_addr, endpoint.address, 4);
+    FromWin(reinterpret_cast<const sockaddr*>(&value), sizeof(value), result);
+  } else if (endpoint.family == 6) {
+    sockaddr_in6 value{}; value.sin6_family = AF_INET6; value.sin6_port = htons(endpoint.port);
+    value.sin6_scope_id = endpoint.scope; memcpy(&value.sin6_addr, endpoint.address, 16);
+    FromWin(reinterpret_cast<const sockaddr*>(&value), sizeof(value), result);
+  } else return errno = ENOTCONN, false;
+  return true;
+}
+void RefreshRelay(const std::shared_ptr<SocketDescription>& description) {
+  if (auto datagram = Datagram(description)) {
+    const auto state = datagram->State();
+    std::lock_guard lock(description->error_mutex);
+    if (description->datagram_relay == datagram) {
+      if (state.error && description->broker_stream.load()) description->connect_result = ErrnoFromWsa(state.error);
+      description->state.store(state.connecting ? ConnectState::kConnecting : state.peer.family ? ConnectState::kConnected :
+          description->broker_stream.load() && description->connect_result ? ConnectState::kFailed : ConnectState::kInitial);
+    }
+    return;
+  }
+  auto relay = Relay(description);
+  if (!relay) return;
+  const auto state = relay->State();
+  std::lock_guard lock(description->error_mutex);
+  if (description->relay != relay || description->native_closing || description->native_closed) return;
+  if (state.connecting) description->state.store(ConnectState::kConnecting);
+  else {
+    description->state.store(state.connected ? ConnectState::kConnected : ConnectState::kFailed);
+    if (state.error && !description->relay_error_recorded) {
+      description->connect_error = description->connect_result = ErrnoFromWsa(state.error);
+      description->relay_error_recorded = true;
+    }
+  }
+}
+void ReleaseRelayWait(void* raw) {
+  static_cast<std::shared_ptr<loopback_relay::Client>*>(raw)->reset();
+}
+}  // namespace
+
+bool HasLoopbackRelay(const std::shared_ptr<SocketDescription>& description) {
+  return Relay(description) != nullptr || Datagram(description) != nullptr;
+}
+bool HasDatagramRelay(const std::shared_ptr<SocketDescription>& description) { return Datagram(description) != nullptr; }
+namespace {
+bool RelayOption(Option option, loopback_relay::Option* mapped) {
+  using R = loopback_relay::Option;
+  switch (option) {
+    case Option::kTcpNoDelay: *mapped = R::kNoDelay; return true;
+    case Option::kKeepAlive: *mapped = R::kKeepAlive; return true;
+    case Option::kOobInline: *mapped = R::kOobInline; return true;
+    case Option::kRcvBuf: *mapped = R::kReceiveBuffer; return true;
+    case Option::kSndBuf: *mapped = R::kSendBuffer; return true;
+    case Option::kRcvLowat: *mapped = R::kReceiveLowWater; return true;
+    case Option::kSndLowat: *mapped = R::kSendLowWater; return true;
+    case Option::kDontRoute: *mapped = R::kDontRoute; return true;
+    case Option::kTcpKeepIdle: *mapped = R::kKeepIdle; return true;
+    case Option::kTcpKeepIntvl: *mapped = R::kKeepInterval; return true;
+    case Option::kTcpKeepCnt: *mapped = R::kKeepCount; return true;
+    case Option::kIpTos: *mapped = R::kIpTos; return true;
+    case Option::kIpTtl: *mapped = R::kIpTtl; return true;
+    case Option::kIpv6V6Only: *mapped = R::kIpv6Only; return true;
+    case Option::kIpv6UnicastHops: *mapped = R::kIpv6Hops; return true;
+    case Option::kIpv6TClass: *mapped = R::kIpv6TrafficClass; return true;
+    default: return false;
+  }
+}
+}  // namespace
+
+int LoopbackRelayOption(const std::shared_ptr<SocketDescription>& description,
+                        Option option, bool set, int* value) {
+  if (auto datagram = Datagram(description)) {
+    using D = loopback_relay::DatagramOption;
+    D mapped;
+    switch (option) {
+      case Option::kBroadcast: mapped = D::kBroadcast; break;
+      case Option::kRcvBuf: mapped = D::kReceiveBuffer; break;
+      case Option::kSndBuf: mapped = D::kSendBuffer; break;
+      case Option::kIpTtl: mapped = D::kIpTtl; break;
+      case Option::kIpTos: mapped = D::kIpTos; break;
+      case Option::kIpv6V6Only: mapped = D::kIpv6Only; break;
+      case Option::kIpv6UnicastHops: mapped = D::kIpv6Hops; break;
+      case Option::kIpv6TClass: mapped = D::kIpv6TrafficClass; break;
+      case Option::kError: mapped = D::kError; break;
+      case Option::kIpMulticastIf: mapped = D::kMulticastIf; break;
+      case Option::kIpMulticastTtl: mapped = D::kMulticastTtl; break;
+      case Option::kIpMulticastLoop: mapped = D::kMulticastLoop; break;
+      case Option::kIpv6MulticastIf: mapped = D::kIpv6MulticastIf; break;
+      case Option::kIpv6MulticastHops: mapped = D::kIpv6MulticastHops; break;
+      case Option::kIpv6MulticastLoop: mapped = D::kIpv6MulticastLoop; break;
+      case Option::kTcpNoDelay: mapped = D::kNoDelay; break;
+      case Option::kKeepAlive: mapped = D::kKeepAlive; break;
+      case Option::kOobInline: mapped = D::kOobInline; break;
+      case Option::kDontRoute: mapped = D::kDontRoute; break;
+      case Option::kRcvLowat: mapped = D::kReceiveLowWater; break;
+      case Option::kSndLowat: mapped = D::kSendLowWater; break;
+      case Option::kTcpKeepIdle: mapped = D::kKeepIdle; break;
+      case Option::kTcpKeepIntvl: mapped = D::kKeepInterval; break;
+      case Option::kTcpKeepCnt: mapped = D::kKeepCount; break;
+      case Option::kAcceptConn: mapped = D::kAcceptConnection; break;
+      default: return errno = EOPNOTSUPP, -1;
+    }
+    int32_t actual = *value;
+    const int error = datagram->Control(mapped, set, &actual);
+    if (error) return errno = ErrnoFromWsa(error), -1;
+    if (!set && option == Option::kError && actual && description->broker_stream.load()) {
+      std::lock_guard lock(description->error_mutex); description->connect_result = ErrnoFromWsa(actual);
+    }
+    if (!set && option == Option::kError && actual) actual = ErrnoFromWsa(actual);
+    *value = actual; return 0;
+  }
+  std::lock_guard native(description->native_call_mutex);
+  auto relay = Relay(description);
+  if (!relay) return errno = ENOTCONN, -1;
+  {
+    std::lock_guard lock(description->error_mutex);
+    if (description->native_closed || description->native_closing) return errno = EBADF, -1;
+  }
+  loopback_relay::Option mapped{};
+  if (!RelayOption(option, &mapped)) return errno = EOPNOTSUPP, -1;
+  int32_t actual = *value;
+  const int error = relay->Control(mapped, set, &actual);
+  if (error) return errno = ErrnoFromWsa(error), -1;
+  if (set) {
+    auto& values = description->relay_option_values;
+    auto entry = std::find_if(values.begin(), values.end(),
+        [option](const auto& value) { return value.first == option; });
+    if (entry == values.end()) values.emplace_back(option, actual);
+    else entry->second = actual;
+  }
+  *value = actual;
+  return 0;
+}
+bool IsLoopbackRelayTarget(const Address& target) {
+  loopback_relay::Endpoint endpoint{};
+  return RelayEndpoint(target, &endpoint) && loopback_relay::IsLoopback(endpoint) &&
+      binder_endpoint::UsesProtectedNetwork();
+}
+
+bool NativeListenerMatches(Socket socket, const Address& target,
+                            const std::shared_ptr<SocketDescription>& description) {
+  std::lock_guard native(description->native_call_mutex);
+  {
+    std::lock_guard lock(description->error_mutex);
+    if (description->native_closed || description->native_closing || description->relay || description->netlink) return false;
+  }
+  int listening = 0;
+  if (GetOption(socket, Option::kAcceptConn, &listening) < 0 || !listening) return false;
+  Address local;
+  loopback_relay::Endpoint bound{}, destination{};
+  if (GetSockName(socket, &local) < 0 || !RelayEndpoint(local, &bound) ||
+      !RelayEndpoint(target, &destination) || bound.port != destination.port) return false;
+  auto mapped = [](loopback_relay::Endpoint* address) {
+    static const uint8_t prefix[12] = {0,0,0,0,0,0,0,0,0,0,255,255};
+    if (address->family == 6 && memcmp(address->address, prefix, sizeof(prefix)) == 0) {
+      memmove(address->address, address->address + 12, 4);
+      memset(address->address + 4, 0, 12);
+      address->family = 4; address->scope = 0;
+    }
+  };
+  const bool ipv6_listener = bound.family == 6;
+  mapped(&bound); mapped(&destination);
+  bool any = true;
+  for (size_t i = 0; i < (bound.family == 4 ? 4u : 16u); ++i) any &= bound.address[i] == 0;
+  if (bound.family == 6 && any && destination.family == 4 && ipv6_listener) {
+    int only = 1;
+    if (GetOption(socket, Option::kIpv6V6Only, &only) < 0 || only) return false;
+    bound.family = 4;
+  }
+  return bound.family == destination.family &&
+      (any || (bound.scope == destination.scope &&
+          memcmp(bound.address, destination.address, bound.family == 4 ? 4 : 16) == 0));
+}
+
+int StartLoopbackRelay(Socket socket, const Address& target,
+                        const std::shared_ptr<SocketDescription>& description) {
+  loopback_relay::Request request{};
+  if (!RelayEndpoint(target, &request.target) || !loopback_relay::IsLoopback(request.target) ||
+      !description->relay_eligible || !binder_endpoint::UsesProtectedNetwork()) return 0;
+  HANDLE token = nullptr; DWORD contained = 0, bytes = 0;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return errno = EACCES, -1;
+  const BOOL inspected = GetTokenInformation(token, TokenIsAppContainer, &contained, sizeof(contained), &bytes);
+  CloseHandle(token);
+  if (!inspected) return errno = EACCES, -1;
+  if (!contained) return 0;
+  // An app's own native listener is already reachable inside its AppContainer.
+  // Keep that real operation in the original namespace, without a host attempt.
+  if (gesher::HasNativeListener(target, description)) return 0;
+  std::lock_guard native(description->native_call_mutex);
+  int type = 0;
+  if (GetOption(socket, Option::kType, &type) < 0 || type != static_cast<int>(Type::kStream)) return 0;
+  WSAPROTOCOL_INFOW protocol{}; int protocol_bytes = sizeof(protocol);
+  if (Api().getsockopt(static_cast<SOCKET>(socket), SOL_SOCKET, SO_PROTOCOL_INFOW,
+          reinterpret_cast<char*>(&protocol), &protocol_bytes) != 0 ||
+      protocol_bytes != static_cast<int>(sizeof(protocol)) || protocol.iAddressFamily != ToWinFamily(target.family) ||
+      protocol.iSocketType != SOCK_STREAM || protocol.iProtocol != IPPROTO_TCP ||
+      protocol.ProtocolChain.ChainLen != BASE_PROTOCOL) return 0;
+  Address source;
+  if (GetSockName(socket, &source) == 0) {
+    if (!RelayEndpoint(source, &request.source) || request.source.port) return 0;
+  }
+  request.source = {};
+  if (BoundInterface(socket, &request.interface_index) < 0) return 0;
+  // Preserve pre-connect mutations on the actual host endpoint before its
+  // bind/connect. Options outside the closed wire set keep their native path.
+  const Socket defaults = Open(target.family, Type::kStream, 0, false);
+  if (defaults == kInvalidSocket) return 0;
+  bool compatible = true;
+  for (Option option : {Option::kTcpNoDelay, Option::kKeepAlive, Option::kRcvBuf, Option::kSndBuf,
+       Option::kOobInline, Option::kDontRoute, Option::kTcpKeepIdle, Option::kTcpKeepIntvl,
+       Option::kTcpKeepCnt, Option::kIpTos, Option::kIpTtl, Option::kIpv6V6Only, Option::kIpv6UnicastHops,
+       Option::kIpv6TClass, Option::kBroadcast, Option::kRcvLowat, Option::kSndLowat}) {
+    int actual = 0, initial = 0;
+    const int a = GetOption(socket, option, &actual), b = GetOption(defaults, option, &initial);
+    if (a != b) compatible = false;
+    if (a == 0 && actual != initial) {
+      loopback_relay::Option mapped{};
+      if (!RelayOption(option, &mapped)) compatible = false;
+      else {
+        const auto index = static_cast<uint32_t>(mapped);
+        request.options.mask |= 1u << index;
+        request.options.values[index] = actual;
+      }
+    }
+  }
+  bool a_on = false, b_on = false; int a_seconds = 0, b_seconds = 0;
+  if (GetLinger(socket, &a_on, &a_seconds) != GetLinger(defaults, &b_on, &b_seconds) ||
+      a_on != b_on || a_seconds != b_seconds) compatible = false;
+  Close(defaults);
+  if (!compatible) return 0;
+  std::lock_guard lock(description->error_mutex);
+  if (description->native_closed || description->native_closing) return errno = EBADF, -1;
+  if (description->connect_operation || description->legacy_connect_active || description->relay)
+    return errno = EALREADY, -1;
+  if (description->connect_generation == UINT64_MAX) return errno = EOVERFLOW, -1;
+  auto relay = loopback_relay::Client::Start(request,
+      [](const auto& operation) { return binder_endpoint::OpenLoopbackRelay(operation); },
+      [] { gesher::WakePollers(); },
+#ifdef GESHER_FORK_LOCK
+      &gesher::ThreadLeaving
+#else
+      nullptr
+#endif
+      );
+  if (!relay) return errno = ENOMEM, -1;
+  ++description->connect_generation;
+  description->connect_error = description->connect_result = 0;
+  description->refusal_generation = 0;
+  description->relay_error_recorded = false;
+  GetOption(socket, Option::kSndTimeo, &description->relay_connect_timeout);
+  description->relay = std::move(relay);
+  description->state.store(ConnectState::kConnecting);
+  return 1;
+}
+
+int AwaitLoopbackRelay(const std::shared_ptr<SocketDescription>& description, bool nonblocking) {
+  auto relay = Relay(description);
+  if (!relay) return errno = ENOTCONN, -1;
+  int timeout = 0;
+  { std::lock_guard lock(description->error_mutex); timeout = description->relay_connect_timeout; }
+  const ULONGLONG deadline = timeout > 0 ? GetTickCount64() + timeout : ~ULONGLONG{0};
+  int result = -1, error = EINPROGRESS;
+  pthread_cleanup_push(ReleaseRelayWait, &relay);
+  for (;;) {
+    const auto state = relay->State();
+    if (!state.connecting) {
+      RefreshRelay(description);
+      result = state.connected && !state.error ? 0 : -1;
+      error = state.error ? ErrnoFromWsa(state.error) : ENOTCONN;
+      if (!nonblocking) {
+        std::lock_guard lock(description->error_mutex);
+        description->connect_error = 0;
+      }
+      break;
+    }
+    if (nonblocking || GetTickCount64() >= deadline) break;
+    pthread_testcancel();
+    relay->WaitForChange(state.revision, 10);
+  }
+  pthread_cleanup_pop(0);
+  if (result < 0) errno = error;
+  return result;
+}
+
+int DisconnectLoopbackRelay(Socket socket, const std::shared_ptr<SocketDescription>& description) {
+  std::lock_guard native(description->native_call_mutex);
+  {
+    std::lock_guard lock(description->error_mutex);
+    if (description->native_closed || description->native_closing) return errno = EBADF, -1;
+  }
+  // Retained host options are the descriptor's options. Restore each confirmed
+  // mutation before exposing the original native endpoint again, including a
+  // reconnect to a non-loopback destination. A real failure leaves the relay
+  // attached, so a failed reset cannot pretend that this state was preserved.
+  for (const auto& [option, value] : description->relay_option_values) {
+    if (SetOption(socket, option, value) < 0) return -1;
+  }
+  std::shared_ptr<loopback_relay::Client> relay;
+  {
+    std::lock_guard lock(description->error_mutex);
+    relay = std::move(description->relay);
+    description->relay_option_values.clear();
+    description->state.store(ConnectState::kInitial);
+    description->connect_result = description->connect_error = 0;
+    description->relay_error_recorded = false;
+  }
+  if (relay) relay->Close();
+  gesher::WakePollers();
+  return 0;
+}
+
+int PollLoopbackRelay(const std::shared_ptr<SocketDescription>& description, int events) {
+  if (auto datagram = Datagram(description)) {
+    RefreshRelay(description);
+    const auto state = datagram->State();
+    std::lock_guard lock(description->error_mutex);
+    if (description->native_closed || description->native_closing) return kPollNval;
+    int result = 0;
+    if ((events & kPollIn) && (state.packets || state.read_eof || state.error)) result |= kPollIn;
+    if ((events & kPollOut) && state.writable) result |= kPollOut;
+    if (state.error) result |= kPollErr;
+    const bool local = description->unix_stream_pair.load() || description->unix_datagram_pair.load();
+    if (description->broker_stream.load() || local) {
+      if (state.connecting) return state.error ? kPollErr : 0;
+      if (state.read_eof && (events & kPollRdHup)) result |= kPollRdHup;
+      if ((events & kPollOut) && state.write_closed) result |= kPollOut;
+      if (state.read_eof && state.write_closed) result |= kPollHup;
+      if ((description->broker_stream.load() || description->unix_seqpacket_pair.load()) &&
+          (state.error || description->state.load() == ConnectState::kFailed)) {
+        result |= kPollHup;
+        if (events & kPollOut) result |= kPollOut;
+      }
+    }
+    return result;
+  }
+  auto relay = Relay(description);
+  if (!relay) return 0;
+  RefreshRelay(description);
+  const auto state = relay->State();
+  std::lock_guard lock(description->error_mutex);
+  if (description->relay != relay) return 0;
+  if (description->native_closing || description->native_closed) return kPollNval;
+  if (state.connecting) return 0;
+  int result = 0;
+  if ((events & kPollIn) && (state.readable || state.read_eof || state.error)) result |= kPollIn;
+  if ((events & kPollOut) && (state.writable || state.write_closed || state.error)) result |= kPollOut;
+  if (description->connect_error) result |= kPollErr;
+  if (state.error || (state.read_eof && state.write_closed)) result |= kPollHup;
+  return result;
+}
+
 Socket Open(Family family, Type type, int protocol, bool process_binding) {
   int win_family = ToWinFamily(family);
   int win_type = ToWinType(type);
@@ -387,6 +794,26 @@ int DnsServers(uint32_t ifindex, std::vector<Address>* servers, uint32_t* select
     break;
   }
   return servers->empty() ? (errno = ENONET, -1) : 0;
+}
+
+bool RawDnsUsesBroker() {
+  return binder_endpoint::UsesProtectedNetwork() &&
+      name_resolution::RequiresBrokerForProcess(GetCurrentProcess());
+}
+int RawDnsQuery(uint32_t index, const uint8_t* packet, size_t size, uint32_t flags,
+                uint32_t budget_ms, const std::atomic<bool>& cancelled, std::vector<uint8_t>* answer) {
+  raw_dns::Request request;
+  request.interface_index = index; request.flags = flags;
+  request.length = static_cast<uint32_t>(size); request.budget_ms = budget_ms;
+  raw_dns::Reply reply;
+  const auto deadline = GetTickCount64() + budget_ms;
+  if (!binder_endpoint::ResolveRawDns(request, packet, &reply, answer, [&] { return !cancelled.load(); }))
+    return cancelled ? ECANCELED : GetTickCount64() >= deadline ? ETIMEDOUT : EIO;
+  if (reply.error == raw_dns::kNoNetwork) return ENONET;
+  if (reply.error == raw_dns::kIoError) return EIO;
+  if (reply.error == raw_dns::kBadMessage) return EBADMSG;
+  if (reply.error == WSATRY_AGAIN) return EAGAIN;
+  return reply.error ? ErrnoFromWsa(reply.error) : 0;
 }
 
 int SocketFamily(Socket s) {
@@ -488,6 +915,63 @@ void UnixPairBeforeClose(Socket s, SocketDescription& description) {
     UnixDatagramBeforeClose(s);
   }
 }
+
+std::mutex g_failed_close_mutex;
+std::shared_ptr<SocketDescription> g_failed_close_head;
+bool g_failed_close_worker = false;
+
+void QueueFailedClose(const std::shared_ptr<SocketDescription>& description);
+
+DWORD WINAPI RetryFailedCloses(void*) {
+  for (;;) {
+    std::shared_ptr<SocketDescription> batch;
+    {
+      std::lock_guard<std::mutex> queue(g_failed_close_mutex);
+      batch = std::move(g_failed_close_head);
+      if (!batch) {
+        g_failed_close_worker = false;
+        return 0;
+      }
+    }
+    // Retry every retained ownership once per batch. One persistent failure
+    // cannot starve other sockets whose close can now complete.
+    while (batch) {
+      auto description = std::move(batch);
+      {
+        std::lock_guard<std::mutex> queue(g_failed_close_mutex);
+        batch = std::move(description->failed_close_next);
+        description->failed_close_queued = false;
+      }
+      Socket socket;
+      {
+        std::lock_guard<std::mutex> native(description->error_mutex);
+        socket = description->quarantined_socket;
+      }
+      if (socket != kInvalidSocket && Close(socket, description, false) < 0) QueueFailedClose(description);
+    }
+    Sleep(10);
+  }
+}
+
+void QueueFailedClose(const std::shared_ptr<SocketDescription>& description) {
+  std::lock_guard<std::mutex> queue(g_failed_close_mutex);
+  if (!description->failed_close_queued) {
+    description->failed_close_next = std::move(g_failed_close_head);
+    g_failed_close_head = description;
+    description->failed_close_queued = true;
+  }
+  if (g_failed_close_worker) return;
+  g_failed_close_worker = true;
+  HANDLE worker = CreateThread(nullptr, 0, RetryFailedCloses, nullptr, 0, nullptr);
+  if (worker != nullptr) CloseHandle(worker);
+  else {
+    // Ownership remains quarantined even if the OS cannot start a worker.
+    // A subsequent failed close retries worker creation without losing it.
+    g_failed_close_worker = false;
+    fprintf(stderr, "gesher-base: native socket close retry worker unavailable error=%lu; ownership retained\n",
+            static_cast<unsigned long>(GetLastError()));
+  }
+}
 }  // namespace
 
 int Close(Socket s, const std::shared_ptr<SocketDescription>& description, bool retain_failure) {
@@ -496,22 +980,72 @@ int Close(Socket s, const std::shared_ptr<SocketDescription>& description, bool 
     return 0;
   }
   if (!description) return closesocket(static_cast<SOCKET>(s)) == 0 ? 0 : Fail();
-  if (description->unix_seqpacket_pair.load()) SeqpacketBeforeCloseImpl(s, *description);
-  else UnixPairBeforeClose(s, *description);
+  const auto keep_alive = description;  // a successful retry may clear its self-quarantine
+  (void)keep_alive;
+  if (auto relay = Relay(description)) relay->Close();
+  auto retained = Datagram(description);
+  const bool managed = description->shared && gesher::socket_shared::Read(&description->shared->Data()->phase) !=
+      static_cast<uint64_t>(gesher::socket_shared::Phase::kUnmanaged);
+  if (!retained && !managed) {
+    if (description->unix_seqpacket_pair.load()) SeqpacketBeforeCloseImpl(s, *description);
+    else UnixPairBeforeClose(s, *description);
+  }
+  std::optional<gesher::socket_shared::Gate> gate;
+  if (description->shared) {
+    gate.emplace(description->shared);
+    if (gate->Error() != ERROR_SUCCESS) {
+      const int error = gesher::ErrnoFromWin32(gate->Error());
+      if (retain_failure) {
+        {
+          std::lock_guard<std::mutex> native(description->error_mutex);
+          description->quarantined_socket = s;
+          description->failed_close_owner = description;
+        }
+        gate.reset();
+        QueueFailedClose(description);
+      }
+      return errno = error, -1;
+    }
+  }
+  bool already_closed;
   {
     std::lock_guard<std::mutex> lock(description->error_mutex);
+    already_closed = description->native_closed;
     description->native_closing = true;
   }
   std::unique_lock<std::mutex> native_call(description->native_call_mutex);
   // SO_LINGER may wait. Never make a finite poll wait for this native call
   // while trying to refresh its completion metadata.
-  const int result = closesocket(static_cast<SOCKET>(s)) == 0 ? 0 : Fail();
-  const int saved = errno;
+  const int physical_result = already_closed || closesocket(static_cast<SOCKET>(s)) == 0 ? 0 : Fail();
+  int result = physical_result, saved = errno;
+  if (retained) {
+    if (!physical_result) {
+      const int error = retained->CommitClose();
+      if (error) { result = -1; saved = ErrnoFromWsa(error); }
+    }
+    retained->Close();
+  }
   {
     std::lock_guard<std::mutex> lock(description->error_mutex);
     // closesocket cancels pending operations. Its event/OVERLAPPED remain owned
     // by the worker until actual completion, including when the number is reused.
-    if (result == 0) description->native_closed = true;
+    if (physical_result == 0) {
+      description->native_closed = true;
+      if (result == 0 && description->shared_gate_owner != 0) {
+        if (CloseHandle(reinterpret_cast<HANDLE>(description->shared_gate_owner))) description->shared_gate_owner = 0;
+        else { result = -1; saved = gesher::ErrnoFromWin32(GetLastError()); }
+      }
+      // Keep the counted capability until every owned auxiliary handle has
+      // closed. A retry never repeats the already successful native close.
+      if (result == 0 && description->shared_capability != 0) {
+        if (CloseHandle(reinterpret_cast<HANDLE>(description->shared_capability))) description->shared_capability = 0;
+        else { result = -1; saved = gesher::ErrnoFromWin32(GetLastError()); }
+      }
+    }
+    if (result == 0) {
+      description->quarantined_socket = kInvalidSocket;
+      description->failed_close_owner.reset();
+    }
     else if (retain_failure) {
       // No allocation after ownership was removed from the fd table. A failed
       // physical close retains both actual handle and description explicitly.
@@ -521,7 +1055,14 @@ int Close(Socket s, const std::shared_ptr<SocketDescription>& description, bool 
     description->native_closing = false;
   }
   native_call.unlock();
-  if (result < 0 && retain_failure) fprintf(stderr, "gesher-base: native socket close failed errno=%d; SOCKET=%llu retained in description quarantine\n", saved, static_cast<unsigned long long>(s));
+  gate.reset();
+  if (result == 0 && description->shared && !description->shared->Data()->broker.Empty())
+    gesher::socket_shared::RunAfterGates(&gesher::RefreshSocketLifetimes);
+  if (result < 0 && retain_failure) {
+    QueueFailedClose(description);
+    fprintf(stderr, "gesher-base: native socket close failed errno=%d; SOCKET=%llu retained for retry\n", saved,
+            static_cast<unsigned long long>(s));
+  }
   errno = saved;
   return result;
 }
@@ -540,6 +1081,18 @@ Socket Duplicate(Socket s) {
 int SetNonBlocking(Socket s, bool on) {
   u_long mode = on ? 1 : 0;
   return ioctlsocket(static_cast<SOCKET>(s), FIONBIO, &mode) == 0 ? 0 : Fail();
+}
+
+bool NativeSocketKind(Socket s, uint32_t* family, uint32_t* type) {
+  WSAPROTOCOL_INFOW info{};
+  int length = sizeof(info);
+  if (Api().getsockopt(static_cast<SOCKET>(s), SOL_SOCKET, SO_PROTOCOL_INFOW,
+                      reinterpret_cast<char*>(&info), &length) != 0) return Fail(), false;
+  if (length != static_cast<int>(sizeof(info)) || info.iAddressFamily <= 0 || info.iSocketType <= 0)
+    return errno = EIO, false;
+  *family = static_cast<uint32_t>(info.iAddressFamily);
+  *type = static_cast<uint32_t>(info.iSocketType);
+  return true;
 }
 
 int ConfigureOwnedDatagram(Socket s) {
@@ -561,6 +1114,7 @@ int Bind(Socket s, const Address& address, const std::shared_ptr<SocketDescripti
     native_call = std::unique_lock<std::mutex>(description->native_call_mutex);
     std::lock_guard<std::mutex> lock(description->error_mutex);
     if (description->native_closed || description->native_closing) return errno = EBADF, -1;
+    if (description->relay) return errno = EINVAL, -1;
   }
   sockaddr_storage ss;
   int len;
@@ -835,6 +1389,7 @@ bool ReadConnectOwnerCensus(OwnerCensus* result) {
 }
 
 void RefreshConnect(const std::shared_ptr<SocketDescription>& description) {
+  RefreshRelay(description);
   std::lock_guard<std::mutex> lock(description->error_mutex);
   auto operation = description->connect_operation;
   if (operation && WaitForSingleObject(operation->submitted, 0) == WAIT_OBJECT_0) FinishConnect(operation);
@@ -880,12 +1435,124 @@ int AwaitConnect(const std::shared_ptr<ConnectOperation>& operation, bool nonblo
   }
 }
 
+namespace {
+bool HasSharedConnection(const SocketDescription& description) {
+  if (!description.shared) return false;
+  namespace shared = gesher::socket_shared;
+  const auto* data = description.shared->Data();
+  const auto phase = static_cast<shared::Phase>(shared::Read(&data->phase));
+  return phase == shared::Phase::kConnected ||
+      (phase == shared::Phase::kUnmanaged && (shared::Read(&data->io_flags) & shared::kByteOnlyConnected) != 0);
+}
+}  // namespace
+
+int AwaitSharedConnect(Socket s, const std::shared_ptr<SocketDescription>& description, bool nonblocking,
+                        uint64_t original_deadline) {
+  namespace shared = gesher::socket_shared;
+  // The broker already reported a pending native attempt. Preserve that
+  // nonblocking submission result even if completion wins the return race.
+  if (nonblocking) return errno = EINPROGRESS, -1;
+  SocketOperationLease lease(description);
+  if (lease.Error() != 0) return errno = lease.Error(), -1;
+  ULONGLONG deadline = original_deadline;
+  if (deadline == 0) {
+    int timeout = 0;
+    if (GetOption(s, Option::kSndTimeo, &timeout) < 0) return -1;
+    deadline = timeout > 0 ? DeadlineAfter(timeout) : ~ULONGLONG{0};
+  }
+  int result = -1, error = EINPROGRESS;
+  auto cleanup = [](void* raw) { static_cast<SocketOperationLease*>(raw)->Reset(); };
+  pthread_cleanup_push(cleanup, &lease);
+  for (;;) {
+    pthread_testcancel();
+    {
+      std::lock_guard<std::mutex> native(description->error_mutex);
+      if (description->native_closed || description->native_closing) { error = EBADF; break; }
+    }
+    const auto phase = static_cast<shared::Phase>(shared::Read(&description->shared->Data()->phase));
+    if (HasSharedConnection(*description)) { result = 0; break; }
+    if (phase == shared::Phase::kFailed || phase == shared::Phase::kRetired) {
+      error = SharedConnectError(*description, true);
+      if (error == 0) error = phase == shared::Phase::kRetired ? EPIPE : EIO;
+      break;
+    }
+    if (nonblocking || (deadline != ~ULONGLONG{0} && MillisUntil(deadline) == 0)) break;
+    PollEntry entry{s, kPollOut, 0, description};
+    const int wait = deadline == ~ULONGLONG{0} ? 10 : std::min(10, MillisUntil(deadline));
+    if (Poll(&entry, 1, wait) < 0) { error = errno; break; }
+    gesher::RefreshSocketLifetimes();
+  }
+  pthread_cleanup_pop(0);
+  if (result < 0) errno = error;
+  return result;
+}
+
+int ConnectShared(Socket s, const Address& address, std::shared_ptr<SocketDescription>& description,
+                   bool* managed) {
+  *managed = false;
+  bool nonblocking;
+  int timeout = 0;
+  {
+    std::lock_guard<std::mutex> native(description->error_mutex);
+    if (description->native_closed || description->native_closing) return errno = EBADF, -1;
+    nonblocking = description->nonblocking.load();
+    if (!nonblocking && GetOption(s, Option::kSndTimeo, &timeout) < 0) return -1;
+  }
+  const ULONGLONG deadline = timeout > 0 ? DeadlineAfter(timeout) : ~ULONGLONG{0};
+  gesher::SocketFd state;
+  state.socket = s;
+  state.description = description;
+  std::shared_ptr<gesher::SocketTransferPin> pin;
+  if (gesher::PinSocketTransfer(state, &pin) < 0) return -1;
+  struct Caller {
+    std::shared_ptr<SocketDescription>* description;
+    gesher::SocketFd* state;
+    std::shared_ptr<gesher::SocketTransferPin>* pin;
+  } caller{&description, &state, &pin};
+  auto cleanup = [](void* raw) {
+    auto& owner = *static_cast<Caller*>(raw);
+    owner.pin->reset();
+    owner.state->description.reset();
+    owner.description->reset();
+  };
+  int result = -1, error = 0;
+  pthread_cleanup_push(cleanup, &caller);
+  for (;;) {
+    pthread_testcancel();
+    {
+      std::lock_guard<std::mutex> native(description->error_mutex);
+      if (description->native_closed || description->native_closing) { error = EBADF; break; }
+    }
+    result = gesher::ManagedSocketConnect(pin, address, managed);
+    error = errno;
+    if (*managed && result < 0 && error == EINPROGRESS) {
+      result = AwaitSharedConnect(s, description, nonblocking, deadline);
+      error = errno;
+      break;
+    }
+    if (result == 0 || !*managed || error != EAGAIN || nonblocking) break;
+    int wait = 10;
+    if (deadline != ~ULONGLONG{0}) {
+      const int remaining = MillisUntil(deadline);
+      if (remaining == 0) break;
+      wait = std::min(wait, remaining);
+    }
+    // There is no connected native endpoint to poll until admission succeeds.
+    // Recheck the real listener/gate after a bounded cancellation slice.
+    Sleep(static_cast<DWORD>(wait));
+  }
+  pthread_cleanup_pop(0);
+  errno = error;
+  return result;
+}
+
 int Listen(Socket s, int backlog, const std::shared_ptr<SocketDescription>& description) {
   std::unique_lock<std::mutex> native_call;
   if (description) {
     native_call = std::unique_lock<std::mutex>(description->native_call_mutex);
     std::lock_guard<std::mutex> lock(description->error_mutex);
     if (description->native_closed || description->native_closing) return errno = EBADF, -1;
+    if (description->relay) return errno = EINVAL, -1;
   }
   return Api().listen(static_cast<SOCKET>(s), backlog) == 0 ? 0 : Fail();
 }
@@ -904,7 +1571,26 @@ Socket Accept(Socket s, Address* peer) {
   return static_cast<Socket>(result);
 }
 
-int GetSockName(Socket s, Address* address) {
+int GetSockName(Socket s, Address* address, const std::shared_ptr<SocketDescription>& description) {
+  if (auto datagram = Datagram(description)) return RelayAddress(datagram->State().local, address) ? 0 : -1;
+  if (auto relay = Relay(description)) {
+    auto state = relay->State();
+    const ULONGLONG deadline = GetTickCount64() + 5000;
+    int cancel_state = 0;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
+    // Wait only for the control handshake's real native bind. The source
+    // phase precedes connect, so a remote timeout never delays getsockname.
+    while (!state.local.family && state.connecting && GetTickCount64() < deadline) {
+      relay->WaitForChange(state.revision, 10);
+      state = relay->State();
+    }
+    const int result = RelayAddress(state.local, address) ? 0 : -1;
+    const int saved = result < 0 && state.error ? ErrnoFromWsa(state.error) : errno;
+    relay.reset();
+    pthread_setcancelstate(cancel_state, nullptr);
+    errno = saved;
+    return result;
+  }
   sockaddr_storage ss;
   int len = sizeof(ss);
   if (Api().getsockname(static_cast<SOCKET>(s), reinterpret_cast<sockaddr*>(&ss), &len) != 0) {
@@ -914,7 +1600,13 @@ int GetSockName(Socket s, Address* address) {
   return 0;
 }
 
-int GetPeerName(Socket s, Address* address) {
+int GetPeerName(Socket s, Address* address, const std::shared_ptr<SocketDescription>& description) {
+  if (auto datagram = Datagram(description)) return RelayAddress(datagram->State().peer, address) ? 0 : -1;
+  if (auto relay = Relay(description)) {
+    const auto state = relay->State();
+    if (!state.connected) return errno = ENOTCONN, -1;
+    return RelayAddress(state.peer, address) ? 0 : -1;
+  }
   sockaddr_storage ss;
   int len = sizeof(ss);
   if (Api().getpeername(static_cast<SOCKET>(s), reinterpret_cast<sockaddr*>(&ss), &len) != 0) {
@@ -924,12 +1616,24 @@ int GetPeerName(Socket s, Address* address) {
   return 0;
 }
 
-int Shutdown(Socket s, bool read, bool write) {
+int Shutdown(Socket s, bool read, bool write, const std::shared_ptr<SocketDescription>& description) {
+  if (auto datagram = Datagram(description)) {
+    const int error = datagram->Shutdown(read, write); return error ? (errno = ErrnoFromWsa(error), -1) : 0;
+  }
+  if (auto relay = Relay(description)) {
+    const int error = relay->Shutdown(read, write);
+    return error ? (errno = ErrnoFromWsa(error), -1) : 0;
+  }
   int how = read && write ? SD_BOTH : read ? SD_RECEIVE : SD_SEND;
   return Api().shutdown(static_cast<SOCKET>(s), how) == 0 ? 0 : Fail();
 }
 
-int Available(Socket s, int* bytes) {
+int Available(Socket s, int* bytes, const std::shared_ptr<SocketDescription>& description) {
+  if (auto datagram = Datagram(description)) { *bytes = static_cast<int>(datagram->State().readable); return 0; }
+  if (auto relay = Relay(description)) {
+    *bytes = static_cast<int>(std::min<size_t>(relay->State().readable, INT_MAX));
+    return 0;
+  }
   u_long n = 0;
   if (ioctlsocket(static_cast<SOCKET>(s), FIONREAD, &n) != 0) return Fail();
   *bytes = static_cast<int>(n);
@@ -1226,9 +1930,15 @@ ptrdiff_t Recv(Socket s, Buffer* buffers, size_t count, int flags, Address* from
   int len = sizeof(ss);
   DWORD received = 0;
   DWORD win_flags = ToWinMsgFlags(flags);
-  if (WSARecvFrom(static_cast<SOCKET>(s), bufs, static_cast<DWORD>(count), &received, &win_flags,
-                  from != nullptr ? reinterpret_cast<sockaddr*>(&ss) : nullptr,
-                  from != nullptr ? &len : nullptr, nullptr, nullptr) != 0) {
+  // Streams without a requested native address use the connected receive
+  // entry. Public Unix source names are supplied from their canonical state.
+  // Choose before receiving; an error must never replay a consuming call.
+  const int result = type == SOCK_STREAM && from == nullptr
+      ? WSARecv(static_cast<SOCKET>(s), bufs, static_cast<DWORD>(count), &received, &win_flags, nullptr, nullptr)
+      : WSARecvFrom(static_cast<SOCKET>(s), bufs, static_cast<DWORD>(count), &received, &win_flags,
+                     from != nullptr ? reinterpret_cast<sockaddr*>(&ss) : nullptr,
+                     from != nullptr ? &len : nullptr, nullptr, nullptr);
+  if (result != 0) {
     if (WSAGetLastError() != WSAEMSGSIZE) return FailIo();
     // A datagram larger than the buffers: Linux returns the part that fit.
     received = 0;
@@ -2200,6 +2910,7 @@ ptrdiff_t RecvUnixStream(Socket s, Buffer* buffers, size_t count, int flags, Add
 }  // namespace
 
 bool StreamSlots(Socket s, SocketDescription& description, uint32_t* local, uint32_t* peer) {
+  if (description.shared) return SharedStreamSlots(s, description, local, peer);
   if (description.unix_named_stream.load()) {
     // The broker's slots for the connection's ends (kRightsNamed), asked
     // once per description; a definitive refusal is kept too (all ones),
@@ -2256,12 +2967,111 @@ bool StreamSlots(Socket s, SocketDescription& description, uint32_t* local, uint
   return true;
 }
 
+#include "winsock_datagram.inc"
+
+namespace {
+struct RelayIoReferences {
+  std::shared_ptr<loopback_relay::Client>* relay;
+  std::vector<std::byte>* bytes;
+  std::shared_ptr<SocketDescription>* description;
+};
+void ReleaseRelayIo(void* raw) {
+  auto& references = *static_cast<RelayIoReferences*>(raw);
+  references.relay->reset();
+  std::vector<std::byte>().swap(*references.bytes);
+  references.description->reset();
+}
+ptrdiff_t RelayIo(Socket socket, Buffer* buffers, size_t count, int flags, bool writing,
+                  std::shared_ptr<SocketDescription>& description, bool dont_wait) {
+  if (count > kMaxBuffers) return errno = EMSGSIZE, -1;
+  if (flags & ~(writing ? 0 : (kMsgPeek | kMsgWaitAll))) return errno = EOPNOTSUPP, -1;
+  size_t requested = 0;
+  for (size_t i = 0; i < count; ++i) {
+    if (buffers[i].len > SIZE_MAX - requested) return errno = EINVAL, -1;
+    requested += buffers[i].len;
+  }
+  auto relay = Relay(description);
+  if (!relay) return errno = ENOTCONN, -1;
+  if (requested == 0) {
+    size_t transferred = 0;
+    const int error = writing ? relay->Send({}, &transferred) : relay->Recv({}, &transferred);
+    return error ? (errno = ErrnoFromWsa(error), -1) : 0;
+  }
+  std::vector<std::byte> bytes(std::min<size_t>(requested, 64 * 1024));
+  if (writing) {
+    size_t offset = 0;
+    for (size_t i = 0; i < count && offset < bytes.size(); ++i) {
+      const size_t copied = std::min(buffers[i].len, bytes.size() - offset);
+      if (!CopyFromUser(bytes.data() + offset, buffers[i].data, copied)) return errno = EFAULT, -1;
+      offset += copied;
+    }
+  }
+  int timeout = 0;
+  GetOption(socket, writing ? Option::kSndTimeo : Option::kRcvTimeo, &timeout);
+  const ULONGLONG deadline = timeout > 0 ? GetTickCount64() + timeout : ~ULONGLONG{0};
+  size_t completed = 0;
+  ptrdiff_t result = -1;
+  int error = EAGAIN;
+  RelayIoReferences references{&relay, &bytes, &description};
+  pthread_cleanup_push(ReleaseRelayIo, &references);
+  for (;;) {
+    const auto state = relay->State();
+    size_t transferred = 0;
+    const bool peek = (flags & kMsgPeek) != 0;
+    const int status = writing
+        ? relay->Send(bytes, &transferred)
+        : relay->Recv(std::span(bytes).first(std::min(bytes.size(), requested - completed)), &transferred, peek);
+    if (status == 0) {
+      if (!writing && transferred) {
+        size_t skip = completed, offset = 0;
+        for (size_t i = 0; i < count && offset < transferred; ++i) {
+          if (skip >= buffers[i].len) { skip -= buffers[i].len; continue; }
+          const size_t copied = std::min(buffers[i].len - skip, transferred - offset);
+          if (!CopyToUser(static_cast<std::byte*>(buffers[i].data) + skip, bytes.data() + offset, copied)) {
+            error = EFAULT; break;
+          }
+          offset += copied; skip = 0;
+        }
+        if (offset != transferred) { result = completed ? static_cast<ptrdiff_t>(completed) : -1; break; }
+      }
+      completed += transferred;
+      if (writing || !transferred || peek || !(flags & kMsgWaitAll) || completed == requested ||
+          dont_wait || description->nonblocking.load()) {
+        result = static_cast<ptrdiff_t>(completed); break;
+      }
+      continue;
+    }
+    if (status != WSAEWOULDBLOCK) {
+      error = ErrnoFromWsa(status);
+      result = completed ? static_cast<ptrdiff_t>(completed) : -1;
+      break;
+    }
+    if (dont_wait || description->nonblocking.load() || GetTickCount64() >= deadline) {
+      result = completed ? static_cast<ptrdiff_t>(completed) : -1; break;
+    }
+    pthread_testcancel();
+    relay->WaitForChange(state.revision, 10);
+  }
+  pthread_cleanup_pop(0);
+  if (result < 0) errno = error;
+  return result;
+}
+}  // namespace
+
 static ptrdiff_t SendOwnedBody(Socket s, const Buffer* buffers, size_t count, int flags, const Address* to,
                                std::shared_ptr<SocketDescription>& description, bool dont_wait,
                                const RightsToken* rights) {
   if (description && description->netlink) {
     if (rights != nullptr && rights->count != 0) return errno = EOPNOTSUPP, -1;
     return gesher::NetlinkSend(*description->netlink, buffers, count, 0, nullptr, 0);
+  }
+  if (Datagram(description)) {
+    return DatagramIoOwned(s, const_cast<Buffer*>(buffers), count, flags, true, to,
+        nullptr, description, dont_wait, nullptr, nullptr, nullptr, rights);
+  }
+  if (HasLoopbackRelay(description)) {
+    if (to || (rights && rights->count)) return errno = EOPNOTSUPP, -1;
+    return RelayIo(s, const_cast<Buffer*>(buffers), count, flags, true, description, dont_wait);
   }
   if (description->unix_seqpacket_pair.load()) {
     // A destination address on the connected pair is ignored, as on Linux.
@@ -2303,6 +3113,20 @@ static ptrdiff_t RecvOwnedBody(Socket s, Buffer* buffers, size_t count, int flag
     return gesher::NetlinkRecv(description, buffers, count, 0, nullptr, nullptr,
                                dont_wait, result_flags);
   }
+  if (Datagram(description)) {
+    if (rights) *rights = {};
+    if (credentials) *credentials = {};
+    return DatagramIoOwned(s, buffers, count, flags, false, nullptr, from,
+        description, dont_wait, result_flags, credentials, rights);
+  }
+  if (HasLoopbackRelay(description)) {
+    if (rights) *rights = {};
+    if (credentials) *credentials = {};
+    if (result_flags) *result_flags = 0;
+    const ptrdiff_t result = RelayIo(s, buffers, count, flags, false, description, dont_wait);
+    if (result >= 0 && from) GetPeerName(s, from, description);
+    return result;
+  }
   if (description->unix_seqpacket_pair.load()) {
     // The unnamed peer has no source address (socket.cc reports length 0).
     return RecvUnixSeqpacket(s, buffers, count, flags, description, dont_wait, result_flags,
@@ -2321,11 +3145,190 @@ static ptrdiff_t RecvOwnedBody(Socket s, Buffer* buffers, size_t count, int flag
   return RecvOwnedRaw(s, buffers, count, flags, from, description, dont_wait, result_flags);
 }
 
+namespace {
+// A newly created native AF_UNIX endpoint can be connected by an imported
+// alias. Select the transport under its gate so a pre-connect snapshot cannot
+// send uncounted bytes just as another process publishes managed state.
+int SocketIoMode(Socket s, const std::shared_ptr<SocketDescription>& description, bool receive = false) {
+  if (!description || !description->shared) return 0;
+  gesher::socket_shared::Gate gate(description->shared);
+  if (gate.Error() != ERROR_SUCCESS) return errno = gesher::ErrnoFromWin32(gate.Error()), -1;
+  std::lock_guard<std::mutex> native(description->error_mutex);
+  if (description->native_closed || description->native_closing) return errno = EBADF, -1;
+  const auto* data = description->shared->Data();
+  if (gesher::socket_shared::Read(&data->phase) !=
+      static_cast<uint64_t>(gesher::socket_shared::Phase::kUnmanaged)) {
+    // A bound byte-only connection is private until its association finishes.
+    // It has no descriptor transport to dispatch to, even if a broker sweep
+    // completes the connection before a wrongly selected I/O RPC arrives.
+    // Report the current unconnected state; every later call selects again
+    // under this same endpoint gate and uses native I/O after publication.
+    if (gesher::socket_shared::Read(&data->role) ==
+          static_cast<uint64_t>(gesher::socket_shared::Role::kBound) &&
+        (description->shared->Flags() & gesher::socket_shared::kNamedStream) == 0)
+      return errno = receive ? EINVAL : ENOTCONN, -1;
+    return 1;
+  }
+  if (data->native_family == gesher::socket_shared::kNativeUnix &&
+      data->native_type == gesher::socket_shared::kNativeStream && !HasSharedConnection(*description)) {
+    Address peer;
+    if (GetPeerName(s, &peer) < 0) return -1;
+  }
+  return 0;
+}
+
+struct ManagedIoCaller {
+  std::shared_ptr<SocketDescription>* description;
+  gesher::SocketFd* state;
+  std::shared_ptr<gesher::PreparedSocketSend>* send;
+  std::shared_ptr<gesher::PreparedSocketReceive>* receive;
+  std::vector<Buffer>* remaining;
+};
+
+void ReleaseManagedIoCaller(void* raw) {
+  auto& caller = *static_cast<ManagedIoCaller*>(raw);
+  if (caller.send != nullptr) caller.send->reset();
+  if (caller.receive != nullptr) caller.receive->reset();
+  if (caller.remaining != nullptr) std::vector<Buffer>().swap(*caller.remaining);
+  caller.state->description.reset();
+  caller.description->reset();
+}
+
+bool ManagedIoDeadline(Socket s, SocketDescription& description, bool writing, ULONGLONG* deadline) {
+  std::lock_guard<std::mutex> native(description.error_mutex);
+  if (description.native_closed || description.native_closing) return errno = EBADF, false;
+  int timeout = 0;
+  if (GetOption(s, writing ? Option::kSndTimeo : Option::kRcvTimeo, &timeout) < 0) return false;
+  *deadline = timeout > 0 ? DeadlineAfter(timeout) : ~ULONGLONG{0};
+  return true;
+}
+
+int WaitManagedIo(Socket s, const std::shared_ptr<SocketDescription>& description,
+                   bool writing, ULONGLONG deadline) {
+  int wait = 10;
+  if (deadline != ~ULONGLONG{0}) {
+    const int remaining = MillisUntil(deadline);
+    if (remaining == 0) return errno = EAGAIN, -1;
+    wait = std::min(wait, remaining);
+  }
+  PollEntry entry{s, writing ? kPollOut : kPollIn, 0, description};
+  return Poll(&entry, 1, wait) < 0 ? -1 : 0;
+}
+
+ptrdiff_t SendManagedSocket(Socket s, const Buffer* buffers, size_t count, int flags, const Address* to,
+                            std::shared_ptr<SocketDescription>& description, bool dont_wait,
+                            const std::vector<int>* descriptors, uint64_t limit) {
+  if (to != nullptr && !description->unix_seqpacket_pair.load())
+    return errno = description->unix_datagram_pair.load() ? EOPNOTSUPP : EISCONN, -1;
+  const bool nonblocking = dont_wait || description->nonblocking.load();
+  ULONGLONG deadline;
+  if (!ManagedIoDeadline(s, *description, true, &deadline)) return -1;
+  gesher::SocketFd state;
+  state.socket = s;
+  state.description = description;
+  std::shared_ptr<gesher::PreparedSocketSend> prepared;
+  const std::vector<int> empty;
+  if (gesher::PrepareSocketSend(state, buffers, count, flags,
+        descriptors != nullptr ? *descriptors : empty, limit, &prepared) < 0) return -1;
+  ptrdiff_t result = -1;
+  int error = 0;
+  ManagedIoCaller caller{&description, &state, &prepared, nullptr, nullptr};
+  pthread_cleanup_push(ReleaseManagedIoCaller, &caller);
+  for (;;) {
+    pthread_testcancel();
+    {
+      std::lock_guard<std::mutex> native(description->error_mutex);
+      if (description->native_closed || description->native_closing) { error = EBADF; break; }
+    }
+    result = gesher::SendPreparedSocket(prepared);
+    error = errno;
+    if (result >= 0 || error != EAGAIN || nonblocking) break;
+    if (WaitManagedIo(s, description, true, deadline) < 0) { error = errno; break; }
+  }
+  pthread_cleanup_pop(0);
+  errno = error;
+  return result;
+}
+
+ptrdiff_t ReceiveManagedSocket(Socket s, Buffer* buffers, size_t count, int flags, Address* from,
+                               std::shared_ptr<SocketDescription>& description, bool dont_wait,
+                               int* result_flags, UnixCredentials* credentials, std::vector<int>* rights) {
+  const bool nonblocking = dont_wait || description->nonblocking.load();
+  const bool record = description->unix_datagram_pair.load();
+  const bool wait_all = !record && (flags & kMsgWaitAll) != 0 && (flags & kMsgPeek) == 0;
+  size_t total = 0;
+  for (size_t i = 0; i < count; ++i) {
+    if (buffers[i].len > static_cast<size_t>(PTRDIFF_MAX) - total) return errno = EINVAL, -1;
+    total += buffers[i].len;
+  }
+  ULONGLONG deadline;
+  if (!ManagedIoDeadline(s, *description, false, &deadline)) return -1;
+  gesher::SocketFd state;
+  state.socket = s;
+  state.description = description;
+  std::shared_ptr<gesher::PreparedSocketReceive> prepared;
+  if (gesher::PrepareSocketReceive(state, &prepared) < 0) return -1;
+  std::vector<Buffer> remaining;
+  if (count != 0) remaining.assign(buffers, buffers + count);
+  ptrdiff_t result = -1;
+  size_t got = 0;
+  int error = 0, output_flags = 0;
+  ManagedIoCaller caller{&description, &state, nullptr, &prepared, &remaining};
+  pthread_cleanup_push(ReleaseManagedIoCaller, &caller);
+  for (;;) {
+    pthread_testcancel();
+    {
+      std::lock_guard<std::mutex> native(description->error_mutex);
+      if (description->native_closed || description->native_closing) { error = EBADF; break; }
+    }
+    bool boundary = false;
+    int attempt_flags = 0;
+    result = gesher::ReceivePreparedSocket(prepared, remaining.data(), remaining.size(), flags,
+                                           &attempt_flags, credentials, rights, &boundary);
+    error = errno;
+    output_flags |= attempt_flags;
+    if (result >= 0) {
+      got += static_cast<size_t>(result);
+      if (result == 0 || !wait_all || got >= total || boundary || nonblocking) break;
+      size_t skip = static_cast<size_t>(result);
+      for (Buffer& buffer : remaining) {
+        const size_t part = std::min(skip, buffer.len);
+        if (part != 0) buffer.data = static_cast<char*>(buffer.data) + part;
+        buffer.len -= part;
+        skip -= part;
+      }
+      continue;
+    }
+    if (error != EAGAIN || nonblocking) break;
+    if (description->unix_datagram_pair.load() && !description->unix_seqpacket_pair.load() &&
+        (gesher::socket_shared::Read(&description->shared->Data()->io_flags) &
+         gesher::socket_shared::kReadShutdown) != 0) {
+      // Linux's empty read-shut datagram endpoint returns EOF to a blocking
+      // reader; a nonblocking reader still gets EAGAIN. Queued records were
+      // given the first opportunity to return above.
+      result = 0;
+      break;
+    }
+    if (WaitManagedIo(s, description, false, deadline) < 0) { error = errno; break; }
+  }
+  pthread_cleanup_pop(0);
+  if (result_flags != nullptr) *result_flags = output_flags;
+  if ((result >= 0 || got != 0) && from != nullptr) *from = {Family::kUnix};
+  errno = error;
+  return got != 0 ? static_cast<ptrdiff_t>(got) : result;
+}
+}  // namespace
+
 // Progress for edge-triggered and exclusive epoll registrations.
 ptrdiff_t SendOwned(Socket s, const Buffer* buffers, size_t count, int flags, const Address* to,
                     std::shared_ptr<SocketDescription>& description, bool dont_wait,
-                    const RightsToken* rights) {
-  const ptrdiff_t sent = SendOwnedBody(s, buffers, count, flags, to, description, dont_wait, rights);
+                    const RightsToken* rights, const std::vector<int>* descriptors, uint64_t limit) {
+  const int mode = SocketIoMode(s, description);
+  if (mode < 0) return -1;
+  const ptrdiff_t sent = mode != 0
+      ? SendManagedSocket(s, buffers, count, flags, to, description, dont_wait, descriptors, limit)
+      : descriptors != nullptr && !descriptors->empty() ? (errno = EOPNOTSUPP, -1)
+      : SendOwnedBody(s, buffers, count, flags, to, description, dont_wait, rights);
   if (description) {
     size_t total = 0;
     for (size_t i = 0; i < count; ++i) total += buffers[i].len;
@@ -2343,8 +3346,14 @@ ptrdiff_t RecvOwned(Socket s, Buffer* buffers, size_t count, int flags, Address*
                     std::shared_ptr<SocketDescription>& description, bool dont_wait,
                     int* result_flags, UnixCredentials* credentials, RightsToken* rights,
                     std::vector<int>* stream_rights) {
-  const ptrdiff_t n = RecvOwnedBody(s, buffers, count, flags, from, description, dont_wait,
-                                    result_flags, credentials, rights, stream_rights);
+  const int mode = SocketIoMode(s, description, true);
+  if (mode < 0) return -1;
+  if (mode != 0 && rights != nullptr) *rights = {};
+  const ptrdiff_t n = mode != 0
+      ? ReceiveManagedSocket(s, buffers, count, flags, from, description, dont_wait,
+                              result_flags, credentials, stream_rights)
+      : RecvOwnedBody(s, buffers, count, flags, from, description, dont_wait,
+                       result_flags, credentials, rights, stream_rights);
   if (n > 0 && (flags & kMsgPeek) == 0 && description) {
     description->edge_consumed.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
   }
@@ -2535,8 +3544,18 @@ int SetLinger(Socket s, bool on, int seconds) {
 }
 
 int Membership(Socket s, bool join, Family family, const uint8_t* group, uint32_t ifindex,
-               const uint8_t* source) {
+               const uint8_t* source, const std::shared_ptr<SocketDescription>& description) {
   if (family != Family::kInet && family != Family::kInet6) return errno = EAFNOSUPPORT, -1;
+  if (auto datagram = Datagram(description)) {
+    loopback_relay::Endpoint group_endpoint, source_endpoint;
+    group_endpoint.family = family == Family::kInet ? 4 : 6;
+    source_endpoint.family = group_endpoint.family;
+    const size_t size = family == Family::kInet ? 4 : 16;
+    memcpy(group_endpoint.address, group, size);
+    if (source) memcpy(source_endpoint.address, source, size);
+    const int error = datagram->Membership(join, group_endpoint, ifindex, source ? &source_endpoint : nullptr);
+    return error ? (errno = ErrnoFromWsa(error), -1) : 0;
+  }
   auto fill = [family](const uint8_t* address, SOCKADDR_STORAGE* out) {
     memset(out, 0, sizeof(*out));
     if (family == Family::kInet) {
@@ -2627,6 +3646,101 @@ void DrainWakeSocket(Socket s) {
 void CloseWakeSocket(Socket s) { closesocket(static_cast<SOCKET>(s)); }
 
 namespace {
+bool SharedPollSource(const SocketDescription& description, int events, bool* ready) {
+  if (!description.shared) return false;
+  const auto* data = description.shared->Data();
+  const auto phase = static_cast<gesher::socket_shared::Phase>(gesher::socket_shared::Read(&data->phase));
+  const uint64_t io = gesher::socket_shared::Read(&data->io_flags);
+  *ready |= (io & gesher::socket_shared::kResetPending) != 0 ||
+      ((io & gesher::socket_shared::kReadShutdown) != 0 && (events & kPollIn) != 0) ||
+      (io & (gesher::socket_shared::kReadShutdown | gesher::socket_shared::kWriteShutdown)) ==
+          (gesher::socket_shared::kReadShutdown | gesher::socket_shared::kWriteShutdown);
+  const bool listener = gesher::socket_shared::Read(&data->role) ==
+      static_cast<uint64_t>(gesher::socket_shared::Role::kListener);
+  if (!listener && phase != gesher::socket_shared::Phase::kPreparing &&
+      phase != gesher::socket_shared::Phase::kConnecting && phase != gesher::socket_shared::Phase::kFailed &&
+      phase != gesher::socket_shared::Phase::kRetired) return false;
+  *ready |= (listener && gesher::socket_shared::Read(&data->pending_accepts) != 0 && (events & kPollIn) != 0) ||
+      phase == gesher::socket_shared::Phase::kFailed || phase == gesher::socket_shared::Phase::kRetired;
+  return true;
+}
+
+SHORT SharedPollEvents(Socket s, SocketDescription& description, SHORT native, int events,
+                        bool* handled, bool* suppressed) {
+  if (!description.shared) return native;
+  namespace shared = gesher::socket_shared;
+  const auto* data = description.shared->Data();
+  const auto phase = static_cast<shared::Phase>(shared::Read(&data->phase));
+  if (shared::Read(&data->role) == static_cast<uint64_t>(shared::Role::kListener)) {
+    *handled = true;
+    return static_cast<SHORT>((shared::Read(&data->pending_accepts) != 0 ? POLLRDNORM : 0) |
+                              (phase == shared::Phase::kRetired ? POLLHUP : 0));
+  }
+  if (phase == shared::Phase::kPreparing || phase == shared::Phase::kConnecting) {
+    *handled = true;
+    return 0;
+  }
+  if (phase == shared::Phase::kFailed || phase == shared::Phase::kRetired) {
+    *handled = true;
+    return static_cast<SHORT>(POLLHUP | POLLWRNORM | (SharedConnectError(description, false) != 0 ? POLLERR : 0));
+  }
+  if (phase == shared::Phase::kUnmanaged) return native;
+  if (!description.unix_seqpacket_pair.load()) {
+    const uint64_t io = shared::Read(&data->io_flags);
+    if ((io & (shared::kReadShutdown | shared::kWriteShutdown | shared::kResetPending | shared::kResetConsumed)) == 0)
+      return native;
+    *handled = true;
+    if ((io & shared::kReadShutdown) != 0) native |= POLLRDNORM | kSeqpacketPollRdHup;
+    if ((io & (shared::kReadShutdown | shared::kWriteShutdown)) == (shared::kReadShutdown | shared::kWriteShutdown))
+      native |= POLLHUP;
+    if ((io & shared::kResetPending) != 0) native |= POLLERR;
+    else if ((io & shared::kResetConsumed) != 0) native &= ~POLLERR;
+    return native;
+  }
+  *handled = true;
+  SHORT result = native;
+  const uint64_t flags = shared::Read(&data->io_flags);
+  if ((flags & (shared::kReadShutdown | shared::kWriteShutdown)) ==
+          (shared::kReadShutdown | shared::kWriteShutdown) ||
+      (flags & (shared::kPeerReadShutdown | shared::kPeerEof)) ==
+          (shared::kPeerReadShutdown | shared::kPeerEof)) result |= POLLHUP;
+  else result &= ~POLLHUP;  // a native FIN alone is only the peer's write-half shutdown
+  if ((flags & shared::kTailPending) != 0) result &= ~POLLWRNORM;
+  bool eof = (flags & (shared::kReadShutdown | shared::kPeerEof | shared::kResetConsumed)) != 0;
+  if ((flags & shared::kResetPending) != 0) {
+    result |= POLLERR | POLLHUP | POLLRDNORM;
+    eof = true;
+  } else if ((flags & shared::kResetConsumed) != 0) {
+    result = static_cast<SHORT>((result & ~POLLERR) | POLLHUP | POLLRDNORM);
+  } else if (eof) result |= POLLRDNORM;
+  else {
+    // Readiness observes only a complete queued record. The native peek is
+    // nonblocking and never advances broker positions or claims descriptors.
+    UnixRecordHeader header{};
+    size_t length = 0;
+    switch (PeekHead(s, &header, &length)) {
+      case RecordHead::kRecord: result |= POLLRDNORM; break;
+      case RecordHead::kEnd:
+      case RecordHead::kEof: result |= POLLRDNORM; eof = true; break;
+      case RecordHead::kResetMarker:
+      case RecordHead::kReset:
+      case RecordHead::kBroken: result |= POLLERR | POLLHUP | POLLRDNORM; eof = true; break;
+      case RecordHead::kEmpty:
+      case RecordHead::kPartial:
+        if ((result & POLLRDNORM) != 0) *suppressed = true;
+        result &= ~POLLRDNORM;
+        break;
+      case RecordHead::kError: break;
+    }
+  }
+  if (eof) result |= kSeqpacketPollRdHup;
+  if ((result & POLLRDNORM) != 0 && (events & kPollIn) == 0) *suppressed = true;
+  return result;
+}
+
+}  // namespace
+
+namespace {
 // Winsock's WSAPOLLFD is itself named `struct pollfd` (a SOCKET-wide one),
 // as is gesher-base's (an int fd). std::vector members of either would share
 // mangled names, and the linker keeps one copy for both: a vector of the
@@ -2690,7 +3804,16 @@ int Poll(PollEntry* entries, size_t count, int timeout_ms, NativePollObserver ob
   bool has_owned_pending = false;
   bool has_netlink = false;
   bool has_netlink_ready = false;
+  bool has_relay = false, has_relay_ready = false;
+  bool has_shared_source = false;
+  bool has_shared_ready = false;
   for (size_t i = 0; i < count; ++i) {
+    if (HasLoopbackRelay(entries[i].description)) {
+      has_relay = true;
+      fds[i].fd = INVALID_SOCKET;
+      has_relay_ready |= PollLoopbackRelay(entries[i].description, entries[i].events) != 0;
+      continue;
+    }
     if (entries[i].description && entries[i].description->netlink) {
       has_netlink = true;
       fds[i].fd = INVALID_SOCKET;
@@ -2703,6 +3826,11 @@ int Poll(PollEntry* entries, size_t count, int timeout_ms, NativePollObserver ob
       std::lock_guard<std::mutex> lock(entries[i].description->error_mutex);
       owned_pending[i] = entries[i].description->connect_operation != nullptr;
       closed[i] = entries[i].description->native_closed || entries[i].description->native_closing;
+      if (SharedPollSource(*entries[i].description, entries[i].events, &has_shared_ready)) {
+        // Broker publication is authoritative for backlog and connect.
+        owned_pending[i] = true;
+        has_shared_source = true;
+      }
       has_owned_pending |= owned_pending[i];
     }
     fds[i].fd = static_cast<SOCKET>(entries[i].socket);
@@ -2716,11 +3844,16 @@ int Poll(PollEntry* entries, size_t count, int timeout_ms, NativePollObserver ob
     if (entries[i].description && entries[i].description->native_nonblocking_datagram)
       fds[i].events |= POLLRDNORM;
     if (closed[i]) { fds[i].revents = POLLNVAL; continue; }
+    if (owned_pending[i] && entries[i].description && entries[i].description->shared) continue;
     // Windows gates failed-connect ERR/HUP on normal interest, even though
     // those errors are unconditional in Linux poll. Arm write interest only
     // for connecting, non-listening streams. Connected writable sockets and
     // unconnected datagrams must not cause an unrequested-write busy loop.
-    if ((fds[i].events & POLLWRNORM) == 0 || entries[i].description) {
+    // Broker-owned connect can leave this alias's provider name context
+    // stale. Its authoritative completion still uses native WSAPoll for
+    // actual data readiness; a stale name query must not synthesize HUP.
+    const bool shared_connected = entries[i].description && HasSharedConnection(*entries[i].description);
+    if (!shared_connected && ((fds[i].events & POLLWRNORM) == 0 || entries[i].description)) {
       int type = 0, accepting = 0, length = sizeof(type);
       if (Api().getsockopt(fds[i].fd, SOL_SOCKET, SO_TYPE,
                            reinterpret_cast<char*>(&type), &length) == 0 && type == SOCK_STREAM) {
@@ -2751,9 +3884,9 @@ int Poll(PollEntry* entries, size_t count, int timeout_ms, NativePollObserver ob
   }
   // Band-only WSAPoll never wakes for failed ConnectEx. Sample its owned
   // completion on the same bounded slices already used for mixed poll sources.
-  const int wait = (has_lifecycle_hup || has_netlink_ready)
+  const int wait = (has_lifecycle_hup || has_netlink_ready || has_relay_ready || has_shared_ready)
                        ? 0
-                       : (has_owned_pending || has_netlink) &&
+                       : (has_owned_pending || has_netlink || has_relay) &&
                                  (timeout_ms < 0 || timeout_ms > 10)
                              ? 10
                              : timeout_ms;
@@ -2767,7 +3900,7 @@ int Poll(PollEntry* entries, size_t count, int timeout_ms, NativePollObserver ob
   active.reserve(count + (wake != kInvalidSocket ? 1 : 0));
   active_index.reserve(count);
   for (size_t i = 0; i < count; ++i) {
-    if (!owned_pending[i] && !closed[i] &&
+    if (!owned_pending[i] && !closed[i] && !HasLoopbackRelay(entries[i].description) &&
         !(entries[i].description && entries[i].description->netlink)) {
       active.push_back(fds[i]);
       active_index.push_back(i);
@@ -2823,10 +3956,19 @@ int Poll(PollEntry* entries, size_t count, int timeout_ms, NativePollObserver ob
     }
     for (size_t k = 0; k < active.size(); ++k) fds[active_index[k]].revents = active[k].revents;
   } else if (wait > 0) Sleep(static_cast<DWORD>(wait));
+  for (size_t i = 0; !has_shared_source && i < count; ++i)
+    has_shared_source = entries[i].description && entries[i].description->shared &&
+        (fds[i].revents & (POLLHUP | POLLERR)) != 0;
+  if (has_shared_source) gesher::RefreshSocketLifetimes();
   int ready = 0;
   bool suppressed_datagram_read = false;
   for (size_t i = 0; i < count; ++i) {
     SHORT r = fds[i].revents;
+    if (HasLoopbackRelay(entries[i].description)) {
+      entries[i].revents = PollLoopbackRelay(entries[i].description, entries[i].events);
+      if (entries[i].revents) ++ready;
+      continue;
+    }
     if (entries[i].description && entries[i].description->netlink) {
       const auto& description = *entries[i].description;
       entries[i].revents = description.netlink_poll(*description.netlink, entries[i].events);
@@ -2837,7 +3979,12 @@ int Poll(PollEntry* entries, size_t count, int timeout_ms, NativePollObserver ob
       RefreshConnect(entries[i].description);
       auto& description = *entries[i].description;
       std::lock_guard<std::mutex> lock(description.error_mutex);
+      bool shared_handled = false;
+      if (!description.native_closed && !description.native_closing)
+        r = SharedPollEvents(entries[i].socket, description, r, entries[i].events,
+                              &shared_handled, &suppressed_datagram_read);
       if (description.native_closed || description.native_closing) r = POLLNVAL;
+      else if (shared_handled) {}
       else if (description.unix_seqpacket_pair.load())
         r = SeqpacketPollAdjust(entries[i].socket, description, r, entries[i].events, &suppressed_datagram_read);
       else if (description.native_nonblocking_datagram && (r & POLLRDNORM)) {
@@ -3025,6 +4172,7 @@ bool CopyLegacyService(const servent* source, LegacyService* result) {
 GaiError FromWinGai(int error) {
   switch (error) {
     case 0: return GaiError::kOk;
+    case name_resolution::kOverflow: return GaiError::kOverflow;
     case WSATRY_AGAIN: return GaiError::kAgain;
     case WSAEINVAL: return GaiError::kBadFlags;
     case WSANO_RECOVERY: return GaiError::kFail;
@@ -3050,25 +4198,67 @@ int ToWinAiFlags(int flags) {
   return result;
 }
 
-// UTF-16 to UTF-8 into a caller's buffer; false if it does not fit.
-bool NarrowInto(const wchar_t* utf16, char* out, size_t out_len) {
-  int n = WideCharToMultiByte(CP_UTF8, 0, utf16, -1, out, static_cast<int>(out_len), nullptr,
-                              nullptr);
-  return n > 0;
-}
-
 }  // namespace
 
+namespace {
+template<size_t N> bool ResolverText(const char* source, std::array<char, N>* destination) {
+  if (!source) return true;
+  const size_t size = strnlen(source, N);
+  if (size == N) return false;
+  memcpy(destination->data(), source, size + 1); return true;
+}
+bool ExecuteNameQuery(const name_resolution::Request& request, name_resolution::Reply* reply, bool network) {
+  if (network && BrokeredNameResolutionAvailable()) {
+    if (!binder_endpoint::ResolveName(request, reply)) { errno = EIO; return false; }
+  } else name_resolution::Execute(request, reply);
+  return true;
+}
+HostError BrokeredLegacyHost(const name_resolution::Request& request, LegacyHost* result) {
+  auto reply = std::make_unique<name_resolution::Reply>();
+  if (!ExecuteNameQuery(request, reply.get(), true)) return HostError::kInternal;
+  if (reply->error == name_resolution::kOverflow) { errno = EOVERFLOW; return HostError::kInternal; }
+  if (reply->error) return FromLegacyError(reply->error);
+  if (!reply->count) return HostError::kNoData;
+  std::array<char*, name_resolution::kAliases + 1> aliases{};
+  std::array<char*, name_resolution::kResults + 1> addresses{};
+  for (uint32_t i = 0; i < reply->alias_count; ++i) {
+    if (!name_resolution::Text(reply->aliases[i])) return HostError::kNoRecovery;
+    aliases[i] = reply->aliases[i].data();
+  }
+  const int family = reply->entries[0].family;
+  const int length = family == AF_INET ? 4 : family == AF_INET6 ? 16 : 0;
+  if (!length) return HostError::kNoRecovery;
+  for (uint32_t i = 0; i < reply->count; ++i) {
+    if (reply->entries[i].family != family || reply->entries[i].address_size != static_cast<uint32_t>(length))
+      return HostError::kNoRecovery;
+    addresses[i] = reinterpret_cast<char*>(&reply->entries[i].address);
+  }
+  hostent host{reply->host.data(), aliases.data(), static_cast<short>(family), static_cast<short>(length), addresses.data()};
+  return CopyLegacyHost(&host, result);
+}
+}  // namespace
+bool BrokeredNameResolutionAvailable() {
+  return binder_endpoint::UsesProtectedNetwork() &&
+      name_resolution::RequiresBrokerForProcess(GetCurrentProcess());
+}
 HostError LegacyHostByName(const char* name, LegacyHost* result) {
   if (!Startup()) return HostError::kInternal;
-  return CopyLegacyHost(Api().gethostbyname(name), result);
+  unsigned char numeric[16];
+  if (!BrokeredNameResolutionAvailable() || Pton(Family::kInet, name, numeric) == 1 || Pton(Family::kInet6, name, numeric) == 1)
+    return CopyLegacyHost(Api().gethostbyname(name), result);
+  name_resolution::Request request{}; request.kind = name_resolution::Kind::kHostName; request.node_present = 1;
+  if (!ResolverText(name, &request.node)) { errno = EOVERFLOW; return HostError::kInternal; }
+  return BrokeredLegacyHost(request, result);
 }
-
-HostError LegacyHostByAddress(const void* address, size_t length, Family family,
-                             LegacyHost* result) {
+HostError LegacyHostByAddress(const void* address, size_t length, Family family, LegacyHost* result) {
   if (!Startup()) return HostError::kInternal;
-  return CopyLegacyHost(Api().gethostbyaddr(static_cast<const char*>(address),
+  if (!BrokeredNameResolutionAvailable()) return CopyLegacyHost(Api().gethostbyaddr(static_cast<const char*>(address),
       static_cast<int>(length), ToWinFamily(family)), result);
+  name_resolution::Request request{}; request.kind = name_resolution::Kind::kHostAddress;
+  request.family = ToWinFamily(family); request.address_size = static_cast<uint32_t>(length);
+  if (length > sizeof(request.address)) { errno = EINVAL; return HostError::kInternal; }
+  memcpy(&request.address, address, length);
+  return BrokeredLegacyHost(request, result);
 }
 
 bool LegacyServiceByName(const char* name, const char* protocol, LegacyService* result) {
@@ -3081,132 +4271,57 @@ bool LegacyServiceByPort(int port, const char* protocol, LegacyService* result) 
   return CopyLegacyService(Api().getservbyport(port, protocol), result);
 }
 
-GaiError ResolveDefault(const char* node, const char* service, const AddrInfo* hints,
-                       std::vector<AddrInfo>* results) {
-  if (!Startup()) return GaiError::kSystem;
-  ADDRINFOW win_hints = {};
-  if (hints != nullptr) {
-    int family = ToWinFamily(hints->family);
-    if (family < 0) return GaiError::kFamily;
-    win_hints.ai_flags = ToWinAiFlags(hints->flags);
-    win_hints.ai_family = family;
-    win_hints.ai_socktype = hints->type == Type::kOther ? 0 : ToWinType(hints->type);
-    win_hints.ai_protocol = hints->protocol;
-  }
-  std::wstring wnode = node != nullptr ? Widen(node) : std::wstring();
-  std::wstring wservice = service != nullptr ? Widen(service) : std::wstring();
-  ADDRINFOW* list = nullptr;
-  int rc = GetAddrInfoW(node != nullptr ? wnode.c_str() : nullptr,
-                        service != nullptr ? wservice.c_str() : nullptr,
-                        hints != nullptr ? &win_hints : nullptr, &list);
-  if (rc != 0) return FromWinGai(rc);
-  for (ADDRINFOW* ai = list; ai != nullptr; ai = ai->ai_next) {
-    AddrInfo info;
-    info.flags = hints != nullptr ? hints->flags : 0;
-    info.family = FromWinFamily(ai->ai_family);
-    info.type = FromWinType(ai->ai_socktype);
-    info.protocol = ai->ai_protocol;
-    if (info.family == Family::kOther || ai->ai_addr == nullptr) continue;
-    FromWin(ai->ai_addr, static_cast<int>(ai->ai_addrlen), &info.address);
-    if (ai->ai_canonname != nullptr) {
-      char name[NI_MAXHOST];
-      if (NarrowInto(ai->ai_canonname, name, sizeof(name))) info.canonname = name;
-    }
-    results->push_back(std::move(info));
-  }
-  FreeAddrInfoW(list);
-  return results->empty() ? GaiError::kNoData : GaiError::kOk;
-}
-
-// mingw-w64 has DNS_QUERY_RESULT but omits DNS_QUERY_REQUEST/DnsQueryEx.
-// This is Windows' version-1 request layout, with synchronous completion.
-struct InterfaceDnsRequest {
-  ULONG version;
-  PCWSTR name;
-  WORD type;
-  ULONG64 options;
-  void* servers;
-  ULONG ifindex;
-  PDNS_QUERY_COMPLETION_ROUTINE completion;
-  void* context;
-};
-
 GaiError Resolve(const char* node, const char* service, const AddrInfo* hints,
                  std::vector<AddrInfo>* results, uint32_t ifindex) {
-  if (ifindex == UINT32_MAX) ifindex = ProcessInterface();
-  if (ifindex != 0 && ValidateInterface(ifindex) != 0) return GaiError::kSystem;
-  unsigned char numeric[16];
-  if (ifindex == 0 || node == nullptr || (hints != nullptr && (hints->flags & kAiNumericHost)) ||
-      Pton(Family::kInet, node, numeric) == 1 || Pton(Family::kInet6, node, numeric) == 1) {
-    return ResolveDefault(node, service, hints, results);
-  }
-  using Query = DNS_STATUS (WINAPI*)(InterfaceDnsRequest*, PDNS_QUERY_RESULT, void*);
-  struct DnsApi {
-    Query query;
-    decltype(&DnsFree) release;
-  };
-  static const DnsApi dns = [] {
-    HMODULE module = LoadLibraryExW(L"dnsapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    DnsApi api{};
-    LoadProc(module, "DnsQueryEx", &api.query);
-    LoadProc(module, "DnsFree", &api.release);
-    return api;
-  }();
-  std::wstring name = Widen(node);
-  Family family = hints != nullptr ? hints->family : Family::kUnspec;
-  if (family != Family::kUnspec && family != Family::kInet && family != Family::kInet6) {
-    return GaiError::kFamily;
-  }
-  bool mapped = hints != nullptr && (hints->flags & kAiV4Mapped);
-  const WORD types[] = {DNS_TYPE_AAAA, DNS_TYPE_A};
-  for (WORD type : types) {
-    if (type == DNS_TYPE_AAAA && family == Family::kInet) continue;
-    if (type == DNS_TYPE_A && family == Family::kInet6 && !mapped) continue;
-    if (type == DNS_TYPE_A && family == Family::kInet6 && !results->empty() &&
-        !(hints->flags & kAiAll)) continue;
-    InterfaceDnsRequest request{DNS_QUERY_REQUEST_VERSION1, name.c_str(), type,
-                               DNS_QUERY_BYPASS_CACHE, nullptr, ifindex, nullptr, nullptr};
-    DNS_QUERY_RESULT answer{};
-    answer.Version = DNS_QUERY_RESULTS_VERSION1;
-    DNS_STATUS status = dns.query(&request, &answer, nullptr);
-    if (status == ERROR_SUCCESS) {
-      for (auto* record = answer.pQueryRecords; record != nullptr; record = record->pNext) {
-        if (record->wType != type) continue;
-        char address[64];
-        const void* bytes = type == DNS_TYPE_A ? static_cast<const void*>(&record->Data.A.IpAddress)
-                                              : static_cast<const void*>(&record->Data.AAAA.Ip6Address);
-        if (!Ntop(type == DNS_TYPE_A ? Family::kInet : Family::kInet6, bytes,
-                  address, sizeof(address))) continue;
-        AddrInfo numeric_hints = hints != nullptr ? *hints : AddrInfo();
-        numeric_hints.flags |= kAiNumericHost;
-        ResolveDefault(address, service, &numeric_hints, results);
-      }
-    }
-    if (answer.pQueryRecords != nullptr) dns.release(answer.pQueryRecords, DnsFreeRecordList);
-  }
-  return results->empty() ? GaiError::kNoName : GaiError::kOk;
-}
-
-GaiError ReverseResolve(const Address& address, char* host, size_t host_len, char* serv,
-                     size_t serv_len, int flags) {
   if (!Startup()) return GaiError::kSystem;
-  sockaddr_storage ss;
-  int len;
-  if (!ToWin(address, &ss, &len)) return GaiError::kFamily;
-  int win_flags = 0;
-  if (flags & kNiNumericHost) win_flags |= NI_NUMERICHOST;
-  if (flags & kNiNumericServ) win_flags |= NI_NUMERICSERV;
-  if (flags & kNiNoFqdn) win_flags |= NI_NOFQDN;
-  if (flags & kNiNameReqd) win_flags |= NI_NAMEREQD;
-  if (flags & kNiDgram) win_flags |= NI_DGRAM;
-  wchar_t whost[NI_MAXHOST];
-  wchar_t wserv[NI_MAXSERV];
-  int rc = GetNameInfoW(reinterpret_cast<sockaddr*>(&ss), len, host != nullptr ? whost : nullptr,
-                        host != nullptr ? NI_MAXHOST : 0, serv != nullptr ? wserv : nullptr,
-                        serv != nullptr ? NI_MAXSERV : 0, win_flags);
-  if (rc != 0) return FromWinGai(WSAGetLastError());
-  if (host != nullptr && !NarrowInto(whost, host, host_len)) return GaiError::kOverflow;
-  if (serv != nullptr && !NarrowInto(wserv, serv, serv_len)) return GaiError::kOverflow;
+  if (ifindex == UINT32_MAX) ifindex = ProcessInterface();
+  if (ifindex && ValidateInterface(ifindex)) return GaiError::kSystem;
+  name_resolution::Request request{}; request.kind = name_resolution::Kind::kForward;
+  request.node_present = node != nullptr; request.service_present = service != nullptr;
+  request.hints_present = hints != nullptr; request.interface_index = ifindex;
+  if (!ResolverText(node, &request.node) || !ResolverText(service, &request.service)) return GaiError::kOverflow;
+  if (hints) {
+    request.flags = ToWinAiFlags(hints->flags); request.family = ToWinFamily(hints->family);
+    if (request.family < 0) return GaiError::kFamily;
+    request.type = hints->type == Type::kOther ? 0 : ToWinType(hints->type); request.protocol = hints->protocol;
+  }
+  unsigned char numeric[16];
+  const bool network = node && !(hints && (hints->flags & kAiNumericHost)) &&
+      Pton(Family::kInet, node, numeric) != 1 && Pton(Family::kInet6, node, numeric) != 1;
+  auto reply = std::make_unique<name_resolution::Reply>();
+  if (!ExecuteNameQuery(request, reply.get(), network)) return GaiError::kSystem;
+  if (reply->error) return FromWinGai(reply->error);
+  for (uint32_t i = 0; i < reply->count; ++i) {
+    const auto& entry = reply->entries[i];
+    const int size = entry.family == AF_INET ? sizeof(sockaddr_in) : entry.family == AF_INET6 ? sizeof(sockaddr_in6) : 0;
+    if (!size || entry.address_size != static_cast<uint32_t>(size) || !name_resolution::Text(entry.canonical))
+      return errno = EIO, GaiError::kSystem;
+    AddrInfo info; info.flags = hints ? hints->flags : 0; info.family = FromWinFamily(entry.family);
+    info.type = FromWinType(entry.type); info.protocol = entry.protocol;
+    FromWin(reinterpret_cast<const sockaddr*>(&entry.address), size, &info.address);
+    info.canonname = entry.canonical.data(); results->push_back(std::move(info));
+  }
+  return results->empty() ? GaiError::kNoData : GaiError::kOk;
+}
+GaiError ReverseResolve(const Address& address, char* host, size_t host_len, char* serv,
+                       size_t serv_len, int flags) {
+  if (!Startup()) return GaiError::kSystem;
+  name_resolution::Request request{}; request.kind = name_resolution::Kind::kReverse;
+  sockaddr_storage native{}; int size = 0;
+  if (!ToWin(address, &native, &size)) return GaiError::kFamily;
+  memcpy(&request.address, &native, static_cast<size_t>(size)); request.address_size = static_cast<uint32_t>(size);
+  request.node_present = host != nullptr; request.service_present = serv != nullptr;
+  if (flags & kNiNumericHost) request.flags |= NI_NUMERICHOST;
+  if (flags & kNiNumericServ) request.flags |= NI_NUMERICSERV;
+  if (flags & kNiNoFqdn) request.flags |= NI_NOFQDN;
+  if (flags & kNiNameReqd) request.flags |= NI_NAMEREQD;
+  if (flags & kNiDgram) request.flags |= NI_DGRAM;
+  auto reply = std::make_unique<name_resolution::Reply>();
+  if (!ExecuteNameQuery(request, reply.get(), host && !(flags & kNiNumericHost))) return GaiError::kSystem;
+  if (reply->error) return FromWinGai(reply->error);
+  if ((host && strlen(reply->host.data()) >= host_len) || (serv && strlen(reply->service.data()) >= serv_len)) return GaiError::kOverflow;
+  if (host) strcpy(host, reply->host.data());
+  if (serv) strcpy(serv, reply->service.data());
   return GaiError::kOk;
 }
 

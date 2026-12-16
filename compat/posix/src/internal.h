@@ -95,7 +95,8 @@ std::string LinuxPath(const wchar_t* windows);
 // rename, ...): MapPath for kFile, with errno set otherwise: ENOENT for a
 // missing or empty name, `special` for a device or virtual file. Returns false
 // with errno set when there is no file.
-bool DiskPath(const char* path, std::wstring* windows, int special);
+// Only operations with a broker implementation may use allow_broker.
+bool DiskPath(const char* path, std::wstring* windows, int special, bool allow_broker = false);
 
 // unlink (directory false) and rmdir (true) of a mapped path (path.cc).
 int PosixDelete(const std::wstring& windows, bool directory);
@@ -104,6 +105,11 @@ int PosixDelete(const std::wstring& windows, bool directory);
 // path; absolute paths and AT_FDCWD unchanged. False (errno set) if dirfd is
 // not a directory.
 bool ResolveAt(int dirfd, const char* path, std::string* out);
+
+// Physical directory-relative operations use the captured directory object,
+// including after rename. False leaves virtual/absolute paths to ResolveAt.
+bool OpenAtObject(int dirfd, const char* path, int flags, int* result);
+bool DeleteAtObject(int dirfd, const char* path, bool directory, int* result);
 
 // Virtual files and directories (procfs.cc), named as MapPath's kVirtual.
 extern "C" const unsigned char* gesher_auxv_random(void);
@@ -185,6 +191,9 @@ std::string WindowsZoneId();
 
 // A new CRT fd open on NUL (fd.cc), which reserves a number for an fd that
 // gesher-base serves itself: a socket, eventfd or epoll.
+// A non-inheritable native file object for reserving a CRT descriptor slot.
+// A contained process can receive a private anonymous pipe's read end.
+HANDLE OpenFdPlaceholder(bool* pipe = nullptr);
 int ReserveFd();
 
 // Roll back a private, unpublished duplication while another guarded user
@@ -228,14 +237,54 @@ void RegisterMemfdIfSealed(int fd, HANDLE file);
 // carry Gesher's state. kTransferredSocket marks such metadata.
 inline constexpr uint32_t kTransferredSocket = 0x1;
 // False if fd is not a socket; else its handle and description's metadata.
+bool TransferSocket(int fd, uintptr_t* socket, uint64_t* metadata, uintptr_t* shared);
 bool TransferSocket(int fd, uintptr_t* socket, uint64_t* metadata);
+namespace ws { struct SocketDescription; }
+// Partial acquisition owns capabilities before a native socket exists. Reserve
+// its retry owner before duplicating anything: cleanup must keep failed handle
+// closes without allocating, contacting the broker or taking an endpoint gate.
+// Release transfers both fields to the completed native owner.
+class SocketCapabilityOwner {
+ public:
+  SocketCapabilityOwner();
+  ~SocketCapabilityOwner();
+  SocketCapabilityOwner(const SocketCapabilityOwner&) = delete;
+  SocketCapabilityOwner& operator=(const SocketCapabilityOwner&) = delete;
+  HANDLE section = nullptr;
+  HANDLE gate = nullptr;
+  void Release() { section = gate = nullptr; }
+
+ private:
+  std::shared_ptr<ws::SocketDescription> retirement_;
+};
+// A pinned transfer owns its native socket, canonical section (when present)
+// and gate (metadata). Unlike the borrowed helper above, its handles remain
+// alive after the sender closes the descriptor. Canonical captures duplicate
+// capability/gate before native under the source's local ownership guard.
+struct SocketTransferPin {
+  uintptr_t socket = ~uintptr_t{0};
+  uint64_t metadata = 0;
+  uintptr_t shared = 0;
+  SocketTransferPin() = default;
+  SocketTransferPin(const SocketTransferPin&) = delete;
+  SocketTransferPin& operator=(const SocketTransferPin&) = delete;
+  ~SocketTransferPin();
+};
+// 1: socket captured; 0: not a socket; -1: a socket capture failed (errno).
+int CaptureSocketTransfer(int fd, std::shared_ptr<SocketTransferPin>* out);
+struct SocketFd;
+// Pins an already looked-up endpoint; validates native ownership under its
+// local ownership mutex before duplicating. Returns 0, or -1 with errno.
+int PinSocketTransfer(const SocketFd& state, std::shared_ptr<SocketTransferPin>* out);
 // A new fd for `socket`, this process's own handle (taken over, closed on
 // failure), with the description `metadata` describes; -1 with errno.
+int AdoptSocket(uintptr_t socket, uint64_t metadata, uintptr_t shared);
 int AdoptSocket(uintptr_t socket, uint64_t metadata);
 // Closes `socket`, this process's own handle of a socket that arrived with
 // `metadata` but is discarded unreceived (SCM_RIGHTS without control data, a
 // closed receiver's queue), as its descriptor's close would: an AF_UNIX pair
 // end whose last handle this was releases what waits for it.
+void DiscardTransferredSocket(uintptr_t socket, uint64_t metadata, uintptr_t shared);
 void DiscardTransferredSocket(uintptr_t socket, uint64_t metadata);
 // dup/dup2/F_DUPFD: `to` is a memfd exactly when `from` is.
 void CopyMemfdRegistration(int from, int to);

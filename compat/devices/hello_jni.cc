@@ -10,26 +10,21 @@
 #include <nativehelper/JNIHelp.h>
 
 #include "core_jni_helpers.h"
+#include "gesher_jni.h"
+#include "hello_owner.h"
 #include "hello_win.h"
 
 namespace android {
 
-int RegisterGesherNatives(JNIEnv* env, const char* className, const JNINativeMethod* methods,
-                          int count);  // services_natives.cc
-
 namespace {
+
+using gesher::jni::SetIntElement;
 
 namespace hello = gesher::devices::hello;
 
 // Start's failure reasons, as WindowsHello.java reads out[1].
 constexpr jint kReasonNotForeground = 1;
 constexpr jint kReasonWindows = 2;
-
-void SetInt(JNIEnv* env, jintArray array, int index, jint value) {
-  if (array != nullptr && env->GetArrayLength(array) > index) {
-    env->SetIntArrayRegion(array, index, 1, &value);
-  }
-}
 
 hello::Verification* FromHandle(jlong handle) {
   return reinterpret_cast<hello::Verification*>(static_cast<intptr_t>(handle));
@@ -38,11 +33,25 @@ hello::Verification* FromHandle(jlong handle) {
 jint WindowsHello_availability(JNIEnv* env, jclass, jintArray hrOut) {
   HRESULT hr = S_OK;
   int availability = hello::Availability(&hr);
-  SetInt(env, hrOut, 0, static_cast<jint>(hr));
+  SetIntElement(env, hrOut, 0, static_cast<jint>(hr));
   if (availability < 0) {
     ALOGW("hello: availability query failed: HRESULT 0x%08lX", static_cast<unsigned long>(hr));
   }
   return availability;
+}
+
+jint WindowsHello_windowsBuild(JNIEnv*, jclass) {
+  return static_cast<jint>(hello::WindowsBuild());
+}
+
+jlong WindowsHello_ownerWindow(JNIEnv*, jclass, jint pid) {
+  return static_cast<jlong>(
+      reinterpret_cast<intptr_t>(hello::OwnerWindow(static_cast<DWORD>(pid))));
+}
+
+jint WindowsHello_ownerRelation(JNIEnv*, jclass, jlong owner, jint pid) {
+  return static_cast<jint>(hello::ForegroundRelation(
+      reinterpret_cast<HWND>(static_cast<intptr_t>(owner)), static_cast<DWORD>(pid)));
 }
 
 jlong WindowsHello_start(JNIEnv* env, jclass, jint pid, jstring message, jintArray out) {
@@ -55,11 +64,11 @@ jlong WindowsHello_start(JNIEnv* env, jclass, jint pid, jstring message, jintArr
       static_cast<DWORD>(pid), chars != nullptr ? reinterpret_cast<const wchar_t*>(chars) : kEmpty,
       static_cast<size_t>(length), &failure, &hr);
   if (chars != nullptr) env->ReleaseStringChars(message, chars);
-  SetInt(env, out, 0, static_cast<jint>(hr));
+  SetIntElement(env, out, 0, static_cast<jint>(hr));
   if (v == nullptr) {
     jint reason = failure == hello::StartFailure::kNotForeground ? kReasonNotForeground
                                                                  : kReasonWindows;
-    SetInt(env, out, 1, reason);
+    SetIntElement(env, out, 1, reason);
     ALOGW("hello: verification for pid %d did not start: %s, HRESULT 0x%08lX",
           static_cast<int>(pid), reason == kReasonNotForeground ? "not in the foreground"
                                                                 : "Windows refused",
@@ -83,6 +92,9 @@ void WindowsHello_release(JNIEnv*, jclass, jlong handle) {
 
 const JNINativeMethod gMethods[] = {
     {"nativeAvailability", "([I)I", GESHER_JNI(WindowsHello_availability)},
+    {"nativeWindowsBuild", "()I", GESHER_JNI(WindowsHello_windowsBuild)},
+    {"nativeOwnerWindow", "(I)J", GESHER_JNI(WindowsHello_ownerWindow)},
+    {"nativeOwnerRelation", "(JI)I", GESHER_JNI(WindowsHello_ownerRelation)},
     {"nativeStart", "(ILjava/lang/String;[I)J", GESHER_JNI(WindowsHello_start)},
     {"nativeAwait", "(J)I", GESHER_JNI(WindowsHello_await)},
     {"nativeCancel", "(J)V", GESHER_JNI(WindowsHello_cancel)},

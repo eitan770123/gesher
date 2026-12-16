@@ -36,8 +36,10 @@ import java.util.List;
  * <p>The question and the file picker are the system server's ({@link CameraSourceService}):
  * the app's process neither reads the setting nor opens the PC's files itself, it receives
  * the selected image as a read-only descriptor. A client (one app's open of a camera, until
- * it closes it) is asked once: a new size, a picture or a restarted preview keep its answer,
- * and a cancelled question fails its opens rather than asking again.
+ * it closes it) keeps its answer across internal reopens and picture-size captures.
+ * LegacyCamera starts a new choice for each explicit startPreview after an image was
+ * selected, including when a scanner starts another side without closing the camera.
+ * A cancelled question fails its opens rather than asking again on each frame.
  */
 public final class CameraImageSource {
     /** The selected-image camera's id while the setting is on. */
@@ -232,10 +234,15 @@ public final class CameraImageSource {
      */
     static WindowsCamera.Capture open(String id, int width, int height, Choice choice)
             throws WindowsCamera.OpenException {
+        return open(id, width, height, choice, null);
+    }
+
+    static WindowsCamera.Capture open(String id, int width, int height, Choice choice,
+            String attributionTag) throws WindowsCamera.OpenException {
         Selection selection = decide(id, choice, width, height);
         switch (selection.kind) {
             case Selection.CAMERA:
-                return WindowsCamera.open(id, width, height);
+                return WindowsCamera.open(id, width, height, attributionTag);
             case Selection.IMAGE: {
                 int w = Math.max(2, width & ~1);
                 int h = Math.max(2, height & ~1);

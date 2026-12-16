@@ -91,7 +91,11 @@ function PixelDiff($a, $b) {
 
 # The app's own log (its process writes there and, while the launch runs, to the
 # launch's log too).
-function AppLogPath([string] $pkg) { return "$env:LOCALAPPDATA\Gesher\logs\$pkg.log" }
+function AppLogPath([string] $pkg) {
+  $reader = Get-Variable PrivateRuntimeAppLogReader -Scope Script -ErrorAction SilentlyContinue
+  if ($reader -and $reader.Value) { return & $reader.Value $pkg }
+  return "$env:LOCALAPPDATA\Gesher\logs\$pkg.log"
+}
 
 # How long the launch's and the app's logs are: taken before an action, so that only
 # what the logs gained after it counts as the action's result.
@@ -167,14 +171,14 @@ function PngBase64($px) {
   } finally { Remove-Item -LiteralPath $file -ErrorAction SilentlyContinue }
 }
 
-function SavePng($px, [string] $path) {
+function SavePng([int[]] $px, [string] $path) {
   if ($null -eq $px) { return }
   $w = $px[0]; $h = $px[1]
   $bmp = [System.Drawing.Bitmap]::new($w, $h, [System.Drawing.Imaging.PixelFormat]::Format32bppRgb)
   $data = $bmp.LockBits([System.Drawing.Rectangle]::new(0, 0, $w, $h), [System.Drawing.Imaging.ImageLockMode]::WriteOnly,
                         [System.Drawing.Imaging.PixelFormat]::Format32bppRgb)
   for ($y = 0; $y -lt $h; $y++) {
-    [Runtime.InteropServices.Marshal]::Copy([int[]]$px, 2 + $y * $w, [IntPtr]($data.Scan0.ToInt64() + $y * $data.Stride), $w)
+    [Runtime.InteropServices.Marshal]::Copy($px, 2 + $y * $w, [IntPtr]($data.Scan0.ToInt64() + $y * $data.Stride), $w)
   }
   $bmp.UnlockBits($data)
   $bmp.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)
@@ -189,7 +193,33 @@ function StartLogged([string] $commandLine, [string] $log) {
   return [Diagnostics.Process]::Start($psi)
 }
 
-function ReadText([string] $file) { return "$(Get-Content -Raw $file -ErrorAction SilentlyContinue)" }
+function ReadText([string] $file) {
+  if (-not $file) { return '' }
+  $text = "$(Get-Content -Raw $file -ErrorAction SilentlyContinue)"
+  $privateLogs = Get-Variable PrivateRuntimeLauncherLogs -Scope Script -ErrorAction SilentlyContinue
+  if ($privateLogs -and $privateLogs.Value -is [Collections.IDictionary] -and $privateLogs.Value.ContainsKey($file)) {
+    # The elevated test host reads the current installation's own real log.
+    # Ordinary desktop callers continue to receive public launch receipts only.
+    $observation = $privateLogs.Value[$file]
+    $path = AppLogPath $observation.Package
+    if ($path) {
+      $body = "$(Get-Content -LiteralPath $path -Raw -ErrorAction SilentlyContinue)"
+      $from = if ($path -ceq $observation.Path -and $body.Length -ge $observation.Mark) { $observation.Mark } else { 0 }
+      $text += "`n" + $body.Substring($from)
+    }
+  }
+  return $text
+}
+
+function ObservePrivateAppLaunch([string] $log, [string] $pkg) {
+  $privateLogs = Get-Variable PrivateRuntimeLauncherLogs -Scope Script -ErrorAction SilentlyContinue
+  if ($privateLogs) {
+    # Private stdout is appended across launches of the same installation.
+    # Observe only output added after this command, so old PIDs/frames cannot qualify it.
+    $path = AppLogPath $pkg
+    $privateLogs.Value[$log] = @{ Package = $pkg; Path = $path; Mark = (ReadText $path).Length }
+  }
+}
 
 # The owned-job adapter waits for the parent's live membership verification before
 # any measured window interaction. Ordinary E2E does not enable this protocol.
@@ -254,7 +284,7 @@ function FrontWindow([string] $log, [IntPtr] $hwnd) {
 }
 
 # Captures until two reads a second apart agree on non-blank content (the app settled)
-# or $seconds pass.
+# or $seconds pass. Return one typed buffer so the pipeline does not box each pixel.
 function CaptureSettled([IntPtr] $hwnd, [int] $seconds = 15, $render = $null, $since = $null, $renderReady = $null) {
   $deadline = (Get-Date).AddSeconds($seconds)
   if ($null -ne $renderReady) { $renderReady.Value = $false }
@@ -268,12 +298,12 @@ function CaptureSettled([IntPtr] $hwnd, [int] $seconds = 15, $render = $null, $s
       $an = Analyze $px
       if ($an.Other -ge ($an.Width * $an.Height * 0.005) -and (RenderReadiness $render $px $since).Ready) {
         if ($null -ne $renderReady) { $renderReady.Value = $true }
-        return $px
+        return ,$px
       }
     }
     $last = $px
   } while ((Get-Date) -lt $deadline)
-  return $last
+  return ,$last
 }
 
 # Diagnose an already failed blank-frame assertion without changing its result or
@@ -383,6 +413,7 @@ function CloseAndWait([IntPtr] $hwnd, $p, [string] $log, [string] $pkg) {
 function RunWindow($a, [string] $commandLine, [string] $tag, [switch] $NoInput, [switch] $Measure) {
   $pkg = $a.package
   $log = Join-Path $OutDir "$pkg.$tag.log"
+  ObservePrivateAppLaunch $log $pkg
   $res = @{ Problems = @(); Info = @() }
   if ($Measure) {
     $script:PerfVerifiedWindowProcesses = @{}

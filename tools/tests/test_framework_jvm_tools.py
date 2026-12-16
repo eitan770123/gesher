@@ -2,11 +2,13 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
 import importlib.util
+import os
 from pathlib import Path
 import tempfile
 import threading
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 
 SPEC = importlib.util.spec_from_file_location(
@@ -110,6 +112,34 @@ class JvmToolsDownloadTest(unittest.TestCase):
         self.builder.jvm_tools()
         self.assertEqual(jar.read_bytes(), JAVA)
 
+    def test_both_rate_limited_origins_use_verified_mirror_and_cache(self):
+        self.builder.JVM_MAVEN_ORIGINS += (f'http://127.0.0.1:{self.server.server_port}/mirror',)
+        self.server.responses['/primary/javapoet'] = [(429, b'limited', 0)]
+        self.server.responses['/alternate/javapoet'] = [(429, b'limited', 0)]
+        self.server.responses['/mirror/javapoet'] = [(200, JAVA, 0)]
+        self.builder.jvm_tools()
+        self.builder.jvm_tools()
+        self.assertEqual(self.server.requests, ['/primary/javapoet'] * 4 +
+                         ['/alternate/javapoet'] * 4 + ['/mirror/javapoet', '/primary/guava'])
+        self.assertEqual((self.cache / 'javapoet.jar').read_bytes(), JAVA)
+        self.assertEqual((self.cache / 'guava.jar').read_bytes(), GUAVA)
+        self.assertEqual({item.name for item in self.cache.iterdir()},
+                         {'kotlinc', 'javapoet.jar', 'guava.jar'})
+
+    def test_mirror_wrong_bytes_never_replace_existing_cache(self):
+        self.builder.JVM_MAVEN_ORIGINS += (f'http://127.0.0.1:{self.server.server_port}/mirror',)
+        jar = self.cache / 'javapoet.jar'
+        jar.write_bytes(b'stale cache')
+        self.server.responses['/primary/javapoet'] = [(404, b'missing', 0)]
+        self.server.responses['/alternate/javapoet'] = [(404, b'missing', 0)]
+        self.server.responses['/mirror/javapoet'] = [(200, b'wrong mirror artifact', 0)]
+        with self.assertRaisesRegex(RuntimeError, 'SHA-256 mismatch'):
+            self.builder.jvm_tools()
+        self.assertEqual(self.server.requests,
+                         ['/primary/javapoet', '/alternate/javapoet', '/mirror/javapoet'])
+        self.assertEqual(jar.read_bytes(), b'stale cache')
+        self.assertEqual({item.name for item in self.cache.iterdir()}, {'kotlinc', jar.name})
+
     def test_continuous_rate_limit_is_bounded(self):
         self.server.responses['/primary/javapoet'] = [(429, b'limited', 0)]
         self.server.responses['/alternate/javapoet'] = [(404, b'missing', 0)]
@@ -117,6 +147,45 @@ class JvmToolsDownloadTest(unittest.TestCase):
             self.builder.jvm_tools()
         self.assertEqual(self.server.requests, ['/primary/javapoet'] * 4 + ['/alternate/javapoet'])
         self.assertEqual({item.name for item in self.cache.iterdir()}, {'kotlinc'})
+
+
+class R8PackagingTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.builder = BUILD.Builder(SimpleNamespace(
+            aosp=self.root / 'aosp', out=self.root / 'out', module='fixture',
+            java_home='/jdk', javac_memory='1g', sdk='36'))
+        self.builder.plan = SimpleNamespace(resources={})
+        self.r8 = self.root / 'shared-r8.jar'
+        self.commands = self.enterContext(mock.patch.object(BUILD, 'run'))
+
+    def test_packaging_uses_verified_shared_compiler(self):
+        payload = b'R8 fixture'
+        self.r8.write_bytes(payload)
+        self.builder.R8_SHA256 = hashlib.sha256(payload).hexdigest()
+        with mock.patch.dict(os.environ, {'R8_JAR': str(self.r8)}):
+            self.builder.package()
+        d8 = self.commands.call_args_list[0].args[0]
+        self.assertEqual(d8[:5], ['/jdk/bin/java', '-Xmx1g', '-cp', str(self.r8),
+                                 'com.android.tools.r8.D8'])
+        self.assertEqual(self.commands.call_count, 2)
+
+    def test_bad_shared_compiler_stops_before_fallback_or_d8(self):
+        with mock.patch.dict(os.environ, {'R8_JAR': str(self.r8)}):
+            with self.assertRaises(FileNotFoundError):
+                self.builder.package()
+            self.r8.write_bytes(b'incorrect compiler')
+            with self.assertRaisesRegex(RuntimeError, 'R8_JAR SHA-256 mismatch'):
+                self.builder.package()
+        self.commands.assert_not_called()
+
+    def test_default_compiler_download_still_works(self):
+        with mock.patch.dict(os.environ, {'R8_JAR': ''}):
+            self.builder.package()
+        expected = str(Path(self.builder.out) / 'r8-9.5.26.jar')
+        self.assertEqual(self.commands.call_args_list[0].args[0],
+                         ['curl', '-fsSL', '-o', expected, self.builder.R8])
+        self.assertEqual(self.commands.call_args_list[1].args[0][3], expected)
 
 
 if __name__ == '__main__':

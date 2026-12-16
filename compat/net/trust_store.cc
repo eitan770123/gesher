@@ -20,6 +20,7 @@
 // Win32 side: Windows' headers and BoringSSL's, no file descriptors.
 
 #include "trust_store.h"
+#include "desktop_resources_snapshot.h"
 
 #include <windows.h>
 #include <wincrypt.h>
@@ -80,6 +81,16 @@ std::wstring WinPath(const std::string& path) {
   std::wstring w = Widen(path);
   for (wchar_t& c : w) {
     if (c == L'/') c = L'\\';
+  }
+  // Private system views have two generation components. Resolve the
+  // drive-less guest path before using extended names for files and staging.
+  if (!w.empty() && w.compare(0, 2, L"\\\\") != 0) {
+    std::wstring full(32768, L'\0');
+    DWORD n = GetFullPathNameW(w.c_str(), static_cast<DWORD>(full.size()), full.data(), nullptr);
+    if (n > 3 && n < full.size() && full[1] == L':' && full[2] == L'\\') {
+      full.resize(n);
+      return L"\\\\?\\" + full;
+    }
   }
   return w;
 }
@@ -166,6 +177,47 @@ void ReadRootProgramMarks(DWORD location, std::set<Sha1>* out) {
     out->insert(thumbprint);
   }
   CertCloseStore(store, 0);
+}
+
+bool ReadDesktopStore(const std::string& pem, Take take, std::vector<Der>* out) {
+  constexpr std::string_view begin = "-----BEGIN CERTIFICATE-----", end = "-----END CERTIFICATE-----";
+  size_t at = 0, count = 0;
+  while (at < pem.size()) {
+    if (pem[at] == '\r' || pem[at] == '\n' || pem[at] == ' ' || pem[at] == '\t') { ++at; continue; }
+    if (++count > 16384 || std::string_view(pem).substr(at, begin.size()) != begin) return false;
+    const size_t last = pem.find(end, at + begin.size());
+    if (last == std::string::npos || last + end.size() - at > 2 * 1024 * 1024) return false;
+    const DWORD length = static_cast<DWORD>(last + end.size() - at);
+    DWORD size = 0;
+    if (!CryptStringToBinaryA(pem.data() + at, length, CRYPT_STRING_BASE64HEADER,
+                             nullptr, &size, nullptr, nullptr) || size > 1024 * 1024) return false;
+    Der bytes(size);
+    if (!CryptStringToBinaryA(pem.data() + at, length, CRYPT_STRING_BASE64HEADER,
+                             bytes.data(), &size, nullptr, nullptr) || size != bytes.size()) return false;
+    PCCERT_CONTEXT cert = CertCreateCertificateContext(X509_ASN_ENCODING, bytes.data(), size);
+    if (!cert) return false;
+    const bool selected = (take != Take::kSelfSigned ||
+        CertCompareCertificateName(X509_ASN_ENCODING, &cert->pCertInfo->Subject, &cert->pCertInfo->Issuer)) &&
+        (take == Take::kForDisallowed || ServerAuthAllowed(cert));
+    CertFreeCertificateContext(cert);
+    if (selected) out->push_back(std::move(bytes));
+    at = last + end.size();
+  }
+  return true;
+}
+bool ReadDesktopRootMarks(std::string_view text, std::set<Sha1>* out) {
+  while (!text.empty()) {
+    if (text.size() < 41 || text[40] != '\n') return false;
+    Sha1 hash{};
+    for (size_t i = 0; i < 40; ++i) {
+      const char c = text[i];
+      const int n = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+      if (n < 0) return false;
+      hash[i / 2] |= static_cast<unsigned char>(n << (i % 2 ? 0 : 4));
+    }
+    out->insert(hash); text.remove_prefix(41);
+  }
+  return true;
 }
 
 bool ReadWholeFile(const std::wstring& path, std::string* out) {
@@ -317,18 +369,45 @@ void RemoveStaleTemporaryFiles(const std::wstring& dir) {
 void Sync() {
   const char* android_root = getenv("ANDROID_ROOT");
   if (android_root == nullptr || *android_root == '\0') return;
-  // The manifest and temporary files live in $ANDROID_ROOT/etc/security, so
-  // cacerts holds only certificates, as on Android: Conscrypt's
-  // DirectoryCertificateSource reads every file in it as one.
+  // Keep publication metadata and staging files outside cacerts. The private
+  // system view grants writes only to this directory and the certificate child;
+  // its immutable etc/security parent remains read-only to system_server.
   std::wstring security = WinPath(std::string(android_root) + "/etc/security");
   std::wstring dir = security + L"\\cacerts";
-  std::wstring manifest_path = security + L"\\.gesher-cacerts";
+  std::wstring state = security + L"\\.gesher-trust-state";
+  std::wstring manifest_path = state + L"\\.gesher-cacerts";
 
   std::vector<Der> bundled, roots, windows, disallowed;
   ReadBundled(&bundled);
   const char* use_windows = getenv("GESHER_WINDOWS_CERTS");
   bool from_windows = use_windows == nullptr || strcmp(use_windows, "0") != 0;
-  for (DWORD location : {CERT_SYSTEM_STORE_CURRENT_USER, CERT_SYSTEM_STORE_LOCAL_MACHINE}) {
+  std::map<std::wstring, std::string> desktop;
+  desktop_resources::Failure failure;
+  const auto snapshot = desktop_resources::Snapshot(
+      {L"ROOT.pem", L"CA.pem", L"AuthRoot.pem", L"Disallowed.pem", L"MicrosoftRootSha1.txt"}, &desktop, &failure);
+  std::set<Sha1> desktop_microsoft;
+  if (snapshot == desktop_resources::Result::kInvalid) {
+    fprintf(stderr, "gesher: the desktop certificate publication is unavailable or incomplete "
+                    "(%s, %ls, error %lu)\n", failure.stage, failure.file, failure.error);
+    return;
+  }
+  if (snapshot == desktop_resources::Result::kReady) {
+    const auto parse = [&](const wchar_t* name, Take take, std::vector<Der>* result) {
+      if (ReadDesktopStore(desktop[name], take, result)) return true;
+      fprintf(stderr, "gesher: invalid desktop certificate store: %ls\n", name);
+      return false;
+    };
+    if (!ReadDesktopRootMarks(desktop[L"MicrosoftRootSha1.txt"], &desktop_microsoft)) {
+      fprintf(stderr, "gesher: invalid desktop certificate marks: MicrosoftRootSha1.txt\n");
+      return;
+    }
+    if (!parse(L"Disallowed.pem", Take::kForDisallowed, &disallowed) ||
+        (from_windows && (!parse(L"ROOT.pem", Take::kAll, &roots) ||
+                          !parse(L"AuthRoot.pem", Take::kAll, &windows) ||
+                          !parse(L"CA.pem", Take::kSelfSigned, &windows)))) return;
+  }
+  if (snapshot == desktop_resources::Result::kAbsent)
+    for (DWORD location : {CERT_SYSTEM_STORE_CURRENT_USER, CERT_SYSTEM_STORE_LOCAL_MACHINE}) {
     if (from_windows) {
       // The ROOT stores: where a root the user, an administrator, group policy
       // or an enterprise installs is, besides Microsoft's own.
@@ -406,6 +485,7 @@ void Sync() {
     for (DWORD location : {CERT_SYSTEM_STORE_CURRENT_USER, CERT_SYSTEM_STORE_LOCAL_MACHINE}) {
       ReadRootProgramMarks(location, &microsoft);
     }
+    microsoft.insert(desktop_microsoft.begin(), desktop_microsoft.end());
     local = trust_store_internal::LocallyInstalledRoots(roots, microsoft, bundled, disallowed);
   }
 
@@ -424,6 +504,7 @@ void Sync() {
   // Temporary files of a writer that died before its rename (every writer
   // holds the mutex while its temporary files exist).
   RemoveStaleTemporaryFiles(security);
+  RemoveStaleTemporaryFiles(state);
   RemoveStaleTemporaryFiles(dir);
   // The manifest is outside the directory: it describes the directory only
   // while the directory and every file it lists exist.
@@ -438,12 +519,12 @@ void Sync() {
   size_t written = 0, removed = 0;
   bool ok = true;
   if (changed) {
-    ok = MakeDirectories(dir);
+    ok = MakeDirectories(dir) && MakeDirectories(state);
     for (const auto& [name, anchor] : files) {
       if (!ok) break;
       std::string existing;
       if (ReadWholeFile(dir + L"\\" + name, &existing) && existing == anchor->pem) continue;
-      if (WriteFileAtomically(dir, name, anchor->pem, security)) {
+      if (WriteFileAtomically(dir, name, anchor->pem, state)) {
         written++;
       } else {
         ok = false;
@@ -461,7 +542,7 @@ void Sync() {
       } while (FindNextFileW(find, &entry));
       FindClose(find);
     }
-    if (ok) ok = WriteFileAtomically(security, L".gesher-cacerts", manifest, security);
+    if (ok) ok = WriteFileAtomically(state, L".gesher-cacerts", manifest, state);
   }
   DWORD error = ok ? 0 : GetLastError();
   trust_store_internal::UserSyncResult user;

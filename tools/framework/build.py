@@ -530,7 +530,11 @@ class Builder:
                            '-o', d, '-j'] + args)
 
     KOTLINC = 'https://github.com/JetBrains/kotlin/releases/download/v2.1.21/kotlin-compiler-2.1.21.zip'
-    JVM_MAVEN_ORIGINS = ('https://repo1.maven.org/maven2', 'https://repo.maven.apache.org/maven2')
+    JVM_MAVEN_ORIGINS = (
+        'https://repo1.maven.org/maven2',
+        'https://repo.maven.apache.org/maven2',
+        'https://maven-central.storage-download.googleapis.com/maven2',
+    )
     JVM_MAVEN_ARTIFACTS = {
         'javapoet': ('com/squareup/javapoet/1.13.0/javapoet-1.13.0.jar',
                      '4c7517e848a71b36d069d12bb3bf46a70fd4cda3105d822b0ed2e19c00b69291'),
@@ -554,7 +558,7 @@ class Builder:
         for origin in self.JVM_MAVEN_ORIGINS:
             url = f'{origin}/{artifact}'
             # Keep failed downloads out of the shared cache. A 404 does not
-            # retry the same origin, but the other Central endpoint may work.
+            # retry the same origin, but another configured mirror may work.
             with tempfile.TemporaryDirectory(prefix=f'{name}-', dir=directory) as temporary:
                 download = os.path.join(temporary, f'{name}.jar')
                 try:
@@ -939,6 +943,7 @@ class Builder:
         return r.returncode
 
     R8 = 'https://dl.google.com/android/maven2/com/android/tools/r8/9.5.26/r8-9.5.26.jar'
+    R8_SHA256 = '3502f087388ce95bbf5254555927f09385dc2636873964d0bd53f3eaf4fb49ad'
 
     def package(self):
         """<out>/<module>.jar: the module's classes dexed with D8 plus its
@@ -946,9 +951,15 @@ class Builder:
         makes the core jars. The runtime's boot class path takes it after
         the core jars (core-oj, core-libart, core-icu4j, then framework);
         that wiring lives with the boot image build, not here."""
-        r8 = os.path.join(self.out, os.path.basename(self.R8))
-        if not os.path.isfile(r8):
-            run(['curl', '-fsSL', '-o', r8, self.R8])
+        r8 = os.environ.get('R8_JAR')
+        if r8:
+            with open(r8, 'rb') as jar:
+                if hashlib.file_digest(jar, 'sha256').hexdigest() != self.R8_SHA256:
+                    raise RuntimeError(f'R8_JAR SHA-256 mismatch: {r8}')
+        else:
+            r8 = os.path.join(self.out, os.path.basename(self.R8))
+            if not os.path.isfile(r8):
+                run(['curl', '-fsSL', '-o', r8, self.R8])
         split = os.path.join(self.out, 'split', self.args.module)
         dex = os.path.join(self.out, 'dex', self.args.module)
         shutil.rmtree(dex, ignore_errors=True)

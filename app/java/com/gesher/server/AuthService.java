@@ -78,14 +78,6 @@ public final class AuthService extends IAuthService.Default {
         /** ITrustManager.isDeviceSecure: the device has a credential the user can confirm. */
         boolean isDeviceSecure(int userId);
 
-        /**
-         * Whether this machine has a TPM whose Platform Crypto Provider opens and reports
-         * hardware backing (WindowsKeyWrap.status() == READY, ADR 0099 phase 2). The
-         * result describes storage capability only and must not upgrade biometric
-         * strength or authorize key use.
-         */
-        boolean isTpmAvailable();
-
         /** A framework string, by its com.android.internal.R.string name. */
         CharSequence string(String name);
 
@@ -116,8 +108,20 @@ public final class AuthService extends IAuthService.Default {
     /** Failed matches that trigger the timed lockout (AOSP's fingerprint threshold). */
     static final int MAX_FAILED_ATTEMPTS = 5;
 
+    /** How a confirm-credential request ends: exactly one call, on the service's thread. */
+    public interface ConfirmationResult {
+        /** {@code confirmed} only after Windows reported the user as verified. */
+        void onResult(boolean confirmed);
+    }
+
+    /** A confirm-credential request in progress. */
+    public interface Confirmation {
+        /** Ends the request (its result is then "not confirmed") and closes Windows' prompt. */
+        void cancel();
+    }
+
     private final Host mHost;
-    private final WindowsHelloBackend mBackend;  // null: no Windows Hello natives
+    private final DeviceCredential mCredential;
     private final WindowsFingerprintBackend mFingerprint;  // null: no WinBio natives
     private final Object mLock = new Object();
     private long mNextRequestId = 1;  // guarded by mLock
@@ -148,15 +152,40 @@ public final class AuthService extends IAuthService.Default {
     private AuthToken mLastFingerprintToken;
     private AuthToken mLastCredentialToken;
 
-    public AuthService(Host host, WindowsHelloBackend backend) {
-        this(host, backend, null);
+    public AuthService(Host host, DeviceCredential credential) {
+        this(host, credential, null);
     }
 
-    public AuthService(Host host, WindowsHelloBackend backend,
+    public AuthService(Host host, DeviceCredential credential,
             WindowsFingerprintBackend fingerprint) {
         mHost = java.util.Objects.requireNonNull(host);
-        mBackend = backend;
+        mCredential = java.util.Objects.requireNonNull(credential);
         mFingerprint = fingerprint;
+    }
+
+    // --- the confirm-credential activity ----------------------------------------------------
+
+    /** Keep device credential confirmations on the upstream credential backend. */
+    Confirmation confirmDeviceCredential(int uid, int pid, String packageName, String message,
+            ConfirmationResult result) {
+        java.util.Objects.requireNonNull(result);
+        final long requestId;
+        synchronized (mLock) {
+            requestId = mNextRequestId++;
+        }
+        final Session session = new Session(requestId, null, null, result, 0 /* operationId */,
+                UserHandle.getCallingUserId(),
+                Authenticators.DEVICE_CREDENTIAL,
+                new WindowsHelloBackend.Request(uid, pid, packageName,
+                        message == null ? "" : message), null);
+        mHost.post(() -> start(session));
+        return () -> mHost.post(() -> {
+            synchronized (mLock) {
+                if (mSession != session) return;  // ended already, or never started
+                mSession = null;
+            }
+            end(session, BiometricConstants.BIOMETRIC_ERROR_CANCELED);
+        });
     }
 
     // --- binder calls ---------------------------------------------------------------------
@@ -227,7 +256,7 @@ public final class AuthService extends IAuthService.Default {
         synchronized (mLock) {
             requestId = mNextRequestId++;
         }
-        final Session session = new Session(requestId, token, receiver, operationId, userId,
+        final Session session = new Session(requestId, token, receiver, null, operationId, userId,
                 authenticators, new WindowsHelloBackend.Request(uid, pid, opPackageName,
                         message(promptInfo)),
                 new WindowsFingerprintBackend.Request(uid, pid, opPackageName,
@@ -262,12 +291,7 @@ public final class AuthService extends IAuthService.Default {
     @Override
     public long getLastAuthenticationTime(int userId, int authenticators) {
         checkUser(userId);
-        // The time of the last confirmation that satisfies these authenticators, or no
-        // authentication: the confirmation itself is real (a fingerprint match, a Windows
-        // Hello confirmation), and this answers only when it happened. This is the channel
-        // the keystore uses to release a key that requires authentication (ADR 0099
-        // phase 2): a fingerprint token satisfies a request only when the strength it
-        // was recorded with covers it — a WEAK match never answers a STRONG request.
+        // Observing a match time does not authorize a keystore operation.
         long last = lastAuthenticationTime(userId, authenticators);
         return last == 0 ? BiometricManager.BIOMETRIC_NO_AUTHENTICATION : last;
     }
@@ -409,6 +433,7 @@ public final class AuthService extends IAuthService.Default {
         final long id;
         final IBinder token;
         final IBiometricServiceReceiver receiver;
+        final ConfirmationResult confirmation;
         final long operationId;
         final int userId;
         final int authenticators;
@@ -420,12 +445,14 @@ public final class AuthService extends IAuthService.Default {
         boolean fingerprint;  // guarded by mLock
         boolean linked;
 
-        Session(long id, IBinder token, IBiometricServiceReceiver receiver, long operationId,
+        Session(long id, IBinder token, IBiometricServiceReceiver receiver,
+                ConfirmationResult confirmation, long operationId,
                 int userId, int authenticators, WindowsHelloBackend.Request request,
                 WindowsFingerprintBackend.Request fingerprintRequest) {
             this.id = id;
             this.token = token;
             this.receiver = receiver;
+            this.confirmation = confirmation;
             this.operationId = operationId;
             this.userId = userId;
             this.authenticators = authenticators;
@@ -511,6 +538,7 @@ public final class AuthService extends IAuthService.Default {
     }
 
     private boolean link(Session session) {
+        if (session.confirmation != null) return true;
         try {
             session.receiver.asBinder().linkToDeath(session, 0);
             session.linked = true;
@@ -524,7 +552,7 @@ public final class AuthService extends IAuthService.Default {
     private void verifyCredential(Session session) {
         session.fingerprint = false;
         try {
-            session.verification = mBackend.verify(session.request,
+            session.verification = mCredential.backend().verify(session.request,
                     result -> mHost.post(() -> verified(session, result)));
         } catch (RuntimeException e) {
             SystemServer.log("auth: Windows Hello verification did not start: " + e);
@@ -726,8 +754,8 @@ public final class AuthService extends IAuthService.Default {
      * Why a credential confirmation cannot be offered, or BIOMETRIC_SUCCESS.
      */
     private int unavailable(Session session) {
-        if (mBackend == null) return BiometricConstants.BIOMETRIC_ERROR_HW_UNAVAILABLE;
-        switch (mBackend.availability()) {
+        if (mCredential.backend() == null) return BiometricConstants.BIOMETRIC_ERROR_HW_UNAVAILABLE;
+        switch (mCredential.state()) {
             case WindowsHelloBackend.AVAILABLE:
                 return BiometricConstants.BIOMETRIC_SUCCESS;
             case WindowsHelloBackend.NOT_CONFIGURED_FOR_USER:
@@ -748,6 +776,10 @@ public final class AuthService extends IAuthService.Default {
             synchronized (mLock) {
                 mLastCredentialToken = new AuthToken(mNextTokenId++, session.userId,
                         session.request.packageName, Authenticators.DEVICE_CREDENTIAL, now());
+            }
+            if (session.confirmation != null) {
+                session.confirmation.onResult(true);
+                return;
             }
             try {
                 session.receiver.onAuthenticationSucceeded(
@@ -794,6 +826,10 @@ public final class AuthService extends IAuthService.Default {
     }
 
     private static void error(Session session, int modality, int error) {
+        if (session.confirmation != null) {
+            session.confirmation.onResult(false);
+            return;
+        }
         try {
             session.receiver.onError(modality, error, 0 /* vendorCode */);
         } catch (RemoteException e) {

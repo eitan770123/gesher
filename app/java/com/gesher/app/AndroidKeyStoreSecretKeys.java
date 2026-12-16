@@ -10,7 +10,6 @@ import android.security.keystore.KeyInfo;
 import android.security.keystore.KeyNotYetValidException;
 import android.security.keystore.KeyProperties;
 import android.security.keystore.KeyProtection;
-import android.security.keystore.KeyStoreCryptoOperation;
 import android.security.keystore.UserAuthArgs;
 
 import java.io.DataInputStream;
@@ -50,17 +49,6 @@ import static android.security.keystore.KeyProperties.*;
 /** In-process software operations for symmetric keys stored with an Android authorization. */
 final class AndroidKeyStoreSecretKeys {
     private AndroidKeyStoreSecretKeys() {}
-
-    private static final SecureRandom HANDLE_RANDOM = new SecureRandom();
-
-    /** A fresh non-zero operation handle so a CryptoObject's getOpId() works (ADR 0099). */
-    static long newHandle() {
-        long h;
-        do {
-            h = HANDLE_RANDOM.nextLong();
-        } while (h == 0);
-        return h;
-    }
 
     private static final String[] HMAC_ALGORITHMS = {
         KEY_ALGORITHM_HMAC_SHA1, KEY_ALGORITHM_HMAC_SHA224, KEY_ALGORITHM_HMAC_SHA256,
@@ -152,10 +140,11 @@ final class AndroidKeyStoreSecretKeys {
     }
 
     /**
-     * User authentication remains unsupported by Gesher's software key operations.
-     * Windows Hello can confirm a device credential and the store can be encrypted at
-     * rest, but neither binds an authorization to each operation. No key requiring
-     * authentication is created or imported:
+     * User authentication, as Android's KeyStore2ParameterUtils.addUserAuthArgs decides it on
+     * a device without enrolled biometrics and without a secure lock screen (gatekeeper's root
+     * secure user id 0), which is what Gesher reports: no biometric authenticator (ADR 0091)
+     * and {@code KeyguardManager.isDeviceSecure() == false}. Gesher's software keystore
+     * cannot bind a key to an authentication either, so no key requiring one is created:
      * a key usable without the authentication would claim a protection that does not exist.
      * KeyGenerator and KeyPairGenerator initialization wrap the exception in an
      * InvalidAlgorithmParameterException, KeyStore.setEntry in a KeyStoreException, as
@@ -553,10 +542,7 @@ final class AndroidKeyStoreSecretKeys {
         }
     }
 
-    public abstract static class AesCipher extends CipherSpi implements KeyStoreCryptoOperation {
-        private final long operationHandle = newHandle();
-        @Override public long getOperationHandle() { return operationHandle; }
-
+    public abstract static class AesCipher extends CipherSpi {
         private final String mode;
         private final String padding;
         private Cipher delegate;
@@ -787,10 +773,7 @@ final class AndroidKeyStoreSecretKeys {
         public Gcm() { super(BLOCK_MODE_GCM, ENCRYPTION_PADDING_NONE); }
     }
 
-    public abstract static class Hmac extends MacSpi implements KeyStoreCryptoOperation {
-        private final long operationHandle = newHandle();
-        @Override public long getOperationHandle() { return operationHandle; }
-
+    public abstract static class Hmac extends MacSpi {
         private final String algorithm;
         private final String digest;
         private final int length;

@@ -95,6 +95,7 @@ int main() {
   RemoveTree(root);
   std::wstring security = root + L"\\etc\\security";
   std::wstring cacerts = security + L"\\cacerts";
+  std::wstring state = security + L"\\.gesher-trust-state";
   CreateDirectoryW(root.c_str(), nullptr);
   CreateDirectoryW((root + L"\\etc").c_str(), nullptr);
   CreateDirectoryW(security.c_str(), nullptr);
@@ -132,7 +133,7 @@ int main() {
   gesher::net::SyncSystemCaCerts();
 
   std::string manifest;
-  CHECK(ReadFile(security + L"\\.gesher-cacerts", &manifest));
+  CHECK(ReadFile(state + L"\\.gesher-cacerts", &manifest));
   std::set<std::wstring> files = List(cacerts);
   for (const std::wstring& name : files) {
     if (!IsCertName(name)) fprintf(stderr, "not a certificate name in cacerts: %ls\n", name.c_str());
@@ -155,17 +156,17 @@ int main() {
   CHECK(lines == files.size());
   // Nothing staged next to the directory stays behind.
   for (const std::wstring& name : List(security)) {
-    CHECK(name == L"cacerts" || name == L".gesher-cacerts");
+    CHECK(name == L"cacerts" || name == L".gesher-trust-state");
   }
 
   // Unchanged: the manifest still matches, nothing is rewritten.
   FILETIME before = {}, after = {};
   WIN32_FILE_ATTRIBUTE_DATA data;
-  if (GetFileAttributesExW((security + L"\\.gesher-cacerts").c_str(), GetFileExInfoStandard, &data)) {
+  if (GetFileAttributesExW((state + L"\\.gesher-cacerts").c_str(), GetFileExInfoStandard, &data)) {
     before = data.ftLastWriteTime;
   }
   gesher::net::SyncSystemCaCerts();
-  if (GetFileAttributesExW((security + L"\\.gesher-cacerts").c_str(), GetFileExInfoStandard, &data)) {
+  if (GetFileAttributesExW((state + L"\\.gesher-cacerts").c_str(), GetFileExInfoStandard, &data)) {
     after = data.ftLastWriteTime;
   }
   CHECK(CompareFileTime(&before, &after) == 0);
@@ -179,13 +180,15 @@ int main() {
   const std::wstring unrelated = security + L"\\.unrelated-config.tmp-11-22";
   CHECK(WriteFile(unrelated, "must remain"));
   CHECK(WriteFile(cacerts + L"\\.0000abcd.0.tmp-11-22", "partial"));
+  CHECK(WriteFile(state + L"\\.0000abcd.0.tmp-11-22", "partial"));
   gesher::net::SyncSystemCaCerts();
   CHECK(List(cacerts) == files);
+  CHECK(List(state) == std::set<std::wstring>{L".gesher-cacerts"});
   std::string unrelated_contents;
   CHECK(ReadFile(unrelated, &unrelated_contents) && unrelated_contents == "must remain");
   CHECK(DeleteFileW(unrelated.c_str()));
   for (const std::wstring& name : List(security)) {
-    CHECK(name == L"cacerts" || name == L".gesher-cacerts");
+    CHECK(name == L"cacerts" || name == L".gesher-trust-state");
   }
 
   // The manifest is outside the directory: a deleted directory, or a deleted
@@ -200,8 +203,45 @@ int main() {
   gesher::net::SyncSystemCaCerts();
   CHECK(List(cacerts) == files);
   std::string again;
-  CHECK(ReadFile(security + L"\\.gesher-cacerts", &again) && again == manifest);
+  CHECK(ReadFile(state + L"\\.gesher-cacerts", &again) && again == manifest);
 
+  // The protected runtime publishes a single generation to the loader.
+  // Never publish the bundled roots alone when the deny list is missing,
+  // malformed or still being replaced. Exercise Win32 paths beyond MAX_PATH.
+  const std::wstring publication = root + L"\\desktop-resources";
+  CHECK(CreateDirectoryW(publication.c_str(), nullptr));
+  CHECK(SetEnvironmentVariableW(L"GESHER_DESKTOP_RESOURCES", publication.c_str()));
+  CHECK(WriteFile(publication + L"\\state.properties", "ready=false\ngeneration=42\n"));
+  for (const wchar_t* name : {L"ROOT.pem", L"AuthRoot.pem", L"CA.pem", L"MicrosoftRootSha1.txt"})
+    CHECK(WriteFile(publication + L"\\" + name, ""));
+  const auto extended = L"\\\\?\\" + root;
+  const auto component = std::wstring(110, L'a');
+  const auto deep = extended + L"\\" + component + L"\\" + component;
+  CHECK(CreateDirectoryW((extended + L"\\" + component).c_str(), nullptr));
+  CHECK(CreateDirectoryW(deep.c_str(), nullptr));
+  CHECK(CreateDirectoryW((deep + L"\\etc").c_str(), nullptr));
+  CHECK(CreateDirectoryW((deep + L"\\etc\\security").c_str(), nullptr));
+  const auto deep_manifest = deep + L"\\etc\\security\\.gesher-trust-state\\.gesher-cacerts";
+  CHECK(deep_manifest.size() > MAX_PATH);
+  const auto longer = utf8 + "/" + std::string(110, 'a') + "/" + std::string(110, 'a');
+  _putenv_s("ANDROID_ROOT", longer.c_str());
+  gesher::net::SyncSystemCaCerts();
+  CHECK(!ReadFile(deep_manifest, &again));
+  CHECK(WriteFile(publication + L"\\state.properties", "ready=true\ngeneration=42\n"));
+  gesher::net::SyncSystemCaCerts();
+  CHECK(!ReadFile(deep_manifest, &again));
+  CHECK(WriteFile(publication + L"\\Disallowed.pem", "partial"));
+  gesher::net::SyncSystemCaCerts();
+  CHECK(!ReadFile(deep_manifest, &again));
+  std::string root_pem;
+  CHECK(!files.empty() && ReadFile(cacerts + L"\\" + *files.begin(), &root_pem) && !root_pem.empty());
+  CHECK(WriteFile(publication + L"\\ROOT.pem", root_pem));
+  CHECK(WriteFile(publication + L"\\Disallowed.pem", ""));
+  gesher::net::SyncSystemCaCerts();
+  CHECK(ReadFile(deep_manifest, &again) && !again.empty());
+  CHECK(!List(deep + L"\\etc\\security\\cacerts").empty());
+  CHECK(SetEnvironmentVariableW(L"GESHER_DESKTOP_RESOURCES", nullptr));
+  RemoveTree(extended + L"\\" + component);
   RemoveTree(root);
   if (g_failed == 0) {
     printf("trust store layout: all passed (%d checks, %zu certificates)\n", g_checks,

@@ -24,29 +24,6 @@ public final class WindowManagerService extends IWindowManager.Default {
     private static final java.util.Map<String, String> sWindowModes =
             new java.util.concurrent.ConcurrentHashMap<>();
 
-    /** The device-credential backend, or null without its natives (host tests, old builds). */
-    private final WindowsHelloBackend mBackend;
-
-    /** Without a backend the device is not secure, as before (host tests, old builds). */
-    public WindowManagerService() {
-        this(null);
-    }
-
-    public WindowManagerService(WindowsHelloBackend backend) {
-        mBackend = backend;
-    }
-
-    /**
-     * KeyguardManager.isKeyguardSecure: the same answer as TrustService's isDeviceSecure
-     * (ADR 0091 phase 2) — there is a secure lock screen exactly when the signed-in
-     * Windows user can confirm a credential through Windows Hello. There is no keyguard
-     * UI to be locked behind, so nothing here reports the device locked.
-     */
-    @Override
-    public boolean isKeyguardSecure(int userId) {
-        return DeviceCredential.isSecure(mBackend);
-    }
-
     /**
      * The window mode of the package's processes started from now on (what the launcher
      * asked: {@code window}, {@code hidden} or {@code headless};
@@ -106,6 +83,22 @@ public final class WindowManagerService extends IWindowManager.Default {
     public IWindowSession openSession(IWindowSessionCallback callback) {
         Function<IWindowSessionCallback, IWindowSession> factory = sSessionFactory;
         return factory != null ? factory.apply(callback) : mSession.asInterface();
+    }
+
+    /**
+     * KeyguardManager.isKeyguardSecure: PhoneWindowManager answers whether the user has a
+     * secure lock screen (or a locked SIM, which Gesher has not). The same decision as
+     * {@code trust}'s isDeviceSecure ({@link DeviceCredential}, ADR 0091). As AOSP's, another
+     * user's state needs INTERACT_ACROSS_USERS, which only the system holds here.
+     */
+    @Override
+    public boolean isKeyguardSecure(int userId) {
+        if (userId != android.os.UserHandle.getCallingUserId()
+                && android.os.Binder.getCallingPid() != android.os.Process.myPid()
+                && android.os.Binder.getCallingUid() != android.os.Process.SYSTEM_UID) {
+            throw new SecurityException("Requires INTERACT_ACROSS_USERS permission");
+        }
+        return userId == android.os.UserHandle.USER_SYSTEM && DeviceCredential.system().available();
     }
 
     @Override
