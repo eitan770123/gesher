@@ -84,13 +84,12 @@ public final class HostLaunchReceiptTest {
         Class<?> state = Class.forName(atm.getName()+"$State");
         for (Object record : new Object[]{older,pending,newer,foreign}) {
             // Real activities can share a coarse Windows clock tick.
-            set(record,"startTime",100L);
             set(record,"state",Enum.valueOf((Class)state,"RESUMED"));
         }
         set(older,"idle",true);set(foreign,"idle",true);
         List<Object> records=(List<Object>)get(tasks,"mActivities");
         Method above=method(atm,"launchedAbove",recordType);
-        Method waitForStart=method(atm,"waitForStarted",int.class,recordType);
+        Method waitForStart=method(atm,"waitForStarted",int.class,recordType,long.class);
         synchronized(tasks) {
             records.addAll(Arrays.asList(older,pending,newer,foreign));
             try {
@@ -107,19 +106,21 @@ public final class HostLaunchReceiptTest {
                 set(newer,"state",Enum.valueOf((Class)state,"RESUMED"));
                 require(above.invoke(tasks,pending)==newer,
                         "Removing the original record lost the later task activity's order");
-                WaitResult ready=(WaitResult)waitForStart.invoke(tasks,ActivityManager.START_SUCCESS,pending);
+                long requestedAt=android.os.SystemClock.uptimeMillis()-1234;
+                WaitResult ready=(WaitResult)waitForStart.invoke(tasks,ActivityManager.START_SUCCESS,pending,requestedAt);
+                require(ready.totalTime>=1234, "launch time must include this request's dispatch");
                 require(ready.result==ActivityManager.START_SUCCESS && !ready.timeout,
                         "An already-idle successor was replaced by the original process failure");
                 set(newer,"state",Enum.valueOf((Class)state,"DESTROYED"));
-                WaitResult failed=(WaitResult)waitForStart.invoke(tasks,ActivityManager.START_SUCCESS,pending);
+                WaitResult failed=(WaitResult)waitForStart.invoke(tasks,ActivityManager.START_SUCCESS,pending,android.os.SystemClock.uptimeMillis());
                 require(failed.result==ActivityManager.START_CANCELED && !failed.timeout,
                         "Failed pre-idle launch was reported as a successful start");
                 set(pending,"launchFailed",false);set(pending,"finishing",true);
-                WaitResult finished=(WaitResult)waitForStart.invoke(tasks,ActivityManager.START_SUCCESS,pending);
+                WaitResult finished=(WaitResult)waitForStart.invoke(tasks,ActivityManager.START_SUCCESS,pending,android.os.SystemClock.uptimeMillis());
                 require(finished.result==ActivityManager.START_SUCCESS && !finished.timeout,
                         "Deliberate finish-onCreate changed the existing start result");
                 set(pending,"launchFailed",true);set(pending,"idle",true);
-                WaitResult wasReady=(WaitResult)waitForStart.invoke(tasks,ActivityManager.START_SUCCESS,pending);
+                WaitResult wasReady=(WaitResult)waitForStart.invoke(tasks,ActivityManager.START_SUCCESS,pending,android.os.SystemClock.uptimeMillis());
                 require(wasReady.result==ActivityManager.START_SUCCESS,
                         "A completed activity's earlier idle report was discarded");
                 // A trampoline's successor that drew its first frame but is never idle.
@@ -129,7 +130,7 @@ public final class HostLaunchReceiptTest {
                 set(newer,"drawn",true);
                 require(above.invoke(tasks,pending)==newer,
                         "A later drawn activity in the same task did not complete its trampoline");
-                WaitResult drawnAbove=(WaitResult)waitForStart.invoke(tasks,ActivityManager.START_SUCCESS,pending);
+                WaitResult drawnAbove=(WaitResult)waitForStart.invoke(tasks,ActivityManager.START_SUCCESS,pending,android.os.SystemClock.uptimeMillis());
                 require(drawnAbove.result==ActivityManager.START_SUCCESS && !drawnAbove.timeout,
                         "A drawn, never-idle successor was replaced by the original process failure");
             } finally { records.removeAll(Arrays.asList(older,pending,newer,foreign)); }
@@ -160,7 +161,7 @@ public final class HostLaunchReceiptTest {
         Class<?> state = Class.forName(atm.getName()+"$State");
         List<Object> records=(List<Object>)get(tasks,"mActivities");
         List<Object> processes=(List<Object>)get(tasks,"mProcesses");
-        Method waitForStart=method(atm,"waitForStarted",int.class,recordType);
+        Method waitForStart=method(atm,"waitForStarted",int.class,recordType,long.class);
         IBinder controller=((StandIn<?>)get(tasks,"mClient")).asBinder();
         require(controller.getClass().getName().equals("com.gesher.server.stub.IActivityClientControllerStub"),
                 "The controller is not served by its generated stub: "+controller.getClass().getName());
@@ -174,7 +175,7 @@ public final class HostLaunchReceiptTest {
         synchronized(tasks){processes.add(process);records.add(busy);((List<Object>)get(process,"activities")).add(busy);}
         AtomicReference<Object> waited=new AtomicReference<>();
         Thread waiter=new Thread(()->{
-            try { waited.set(waitForStart.invoke(tasks,ActivityManager.START_SUCCESS,busy)); }
+            try { waited.set(waitForStart.invoke(tasks,ActivityManager.START_SUCCESS,busy,android.os.SystemClock.uptimeMillis())); }
             catch (Throwable t) { waited.set(t); }
         },"launch-waiter");
         waiter.setDaemon(true);waiter.start();
@@ -209,7 +210,7 @@ public final class HostLaunchReceiptTest {
         set(headless,"app",process);set(headless,"state",Enum.valueOf((Class)state,"RESUMED"));
         synchronized(tasks){records.add(headless);((List<Object>)get(process,"activities")).add(headless);}
         idleNow.invoke(tasks,headless);
-        WaitResult idle=(WaitResult)waitForStart.invoke(tasks,ActivityManager.START_SUCCESS,headless);
+        WaitResult idle=(WaitResult)waitForStart.invoke(tasks,ActivityManager.START_SUCCESS,headless,android.os.SystemClock.uptimeMillis());
         require(idle.result==ActivityManager.START_SUCCESS && !idle.timeout,"An idle activity's launch was not complete");
 
         // 3. The process dies before the activity drew or idled: a failed start, not success.
@@ -232,10 +233,10 @@ public final class HostLaunchReceiptTest {
         require(!(Boolean)get(busy,"launchFailed") && !(Boolean)get(busy,"drawn"),
                 "A drawn activity's launch was failed by a later death, or its window outlived its process");
         require(get(early,"state")==Enum.valueOf((Class)state,"DESTROYED"),"The unsaved activity outlived its process");
-        WaitResult died=(WaitResult)waitForStart.invoke(tasks,ActivityManager.START_SUCCESS,early);
+        WaitResult died=(WaitResult)waitForStart.invoke(tasks,ActivityManager.START_SUCCESS,early,android.os.SystemClock.uptimeMillis());
         require(died.result==ActivityManager.START_CANCELED && !died.timeout,
                 "A process that died before drawing was reported as a successful start");
-        WaitResult finished=(WaitResult)waitForStart.invoke(tasks,ActivityManager.START_SUCCESS,finishing);
+        WaitResult finished=(WaitResult)waitForStart.invoke(tasks,ActivityManager.START_SUCCESS,finishing,android.os.SystemClock.uptimeMillis());
         require(finished.result==ActivityManager.START_SUCCESS && !finished.timeout,
                 "A trampoline that finished without a window was reported as a failed start");
         // A report for an activity whose process is gone completes nothing.
@@ -274,7 +275,7 @@ public final class HostLaunchReceiptTest {
             Class<?> processType, ActivityInfo info) throws Exception {
         Class<?> state=Class.forName(atm.getName()+"$State");
         Method died=method(atm,"processDied",processType);
-        Method waitForStart=method(atm,"waitForStarted",int.class,recordType);
+        Method waitForStart=method(atm,"waitForStarted",int.class,recordType,long.class);
         Intent intent=new Intent().setComponent(new ComponentName(info.packageName,info.name));
         String[] cases={"crashed","finished","idle","drawn"};
         for (int i=0;i<cases.length;i++) {
@@ -298,7 +299,7 @@ public final class HostLaunchReceiptTest {
             require(get(record,"state").toString().equals("DESTROYED"),cases[i]+" record survived its process");
             require((Boolean)get(record,"launchFailed")==cases[i].equals("crashed"),
                     cases[i]+" record has the wrong launch failure state");
-            WaitResult result=(WaitResult)waitForStart.invoke(tasks,ActivityManager.START_SUCCESS,record);
+            WaitResult result=(WaitResult)waitForStart.invoke(tasks,ActivityManager.START_SUCCESS,record,android.os.SystemClock.uptimeMillis());
             int expected=cases[i].equals("crashed")?ActivityManager.START_CANCELED:ActivityManager.START_SUCCESS;
             require(result.result==expected && !result.timeout,
                     cases[i]+" first launch whose process died reported "+result.result);

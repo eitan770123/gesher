@@ -490,7 +490,6 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
         volatile ActivityRecord resultTo;
         final String resultWho;
         final int requestCode;
-        final long startTime = SystemClock.uptimeMillis();
         // Record construction is guarded by the task-manager monitor. Clock ticks
         // can be shared by several activities and do not establish launch order.
         final long startOrder = mNextActivityOrder++;
@@ -2083,10 +2082,11 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
             String callingFeatureId, Intent intent, String resolvedType, IBinder resultTo,
             String resultWho, int requestCode, int flags, ProfilerInfo profilerInfo,
             Bundle options, int userId) {
+        long requestedAt = SystemClock.uptimeMillis();
         ActivityRecord[] started = new ActivityRecord[1];
         int code = startAwaitingReview(caller, intent, resolvedType, callingPackage, resultTo,
                 resultWho, requestCode, launchTaskId(options), shareIdentity(options), started);
-        return waitForStarted(code, started[0]);
+        return waitForStarted(code, started[0], requestedAt);
     }
 
     /** Read the stored capability on the server and retain its publisher through resolution. */
@@ -2117,12 +2117,13 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
     GesherService.LaunchResult startActivityForHost(Intent intent) {
         if (mAm == null || !mAm.callers().isSystem()) throw new SecurityException("Host launch required");
         if (intent == null) throw new IllegalArgumentException("Missing launch intent");
+        long requestedAt = SystemClock.uptimeMillis();
         ActivityRecord[] started = new ActivityRecord[1];
         String creator = mVerifiedCreator.get();
         int code = startAwaitingReview(null, new Intent(intent), intent.getType(),
                 creator == null ? "com.gesher.launcher" : creator, null, null, 0, -1, false, started);
         ActivityRecord record = started[0];
-        WaitResult result = waitForStarted(code, record);
+        WaitResult result = waitForStarted(code, record, requestedAt);
         ProcessExitStatus.Generation generation;
         int task;
         synchronized (this) {
@@ -2160,7 +2161,7 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
         }
     }
 
-    private WaitResult waitForStarted(int code, ActivityRecord r) {
+    private WaitResult waitForStarted(int code, ActivityRecord r, long requestedAt) {
         WaitResult result = new WaitResult(); result.result = code;
         if (r == null) return result;
         result.who = r.component();
@@ -2198,7 +2199,7 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
                 result.result = ActivityManager.START_CANCELED;
             }
         }
-        result.totalTime = SystemClock.uptimeMillis() - r.startTime;
+        result.totalTime = SystemClock.uptimeMillis() - requestedAt;
         return result;
     }
 
