@@ -181,8 +181,8 @@ std::shared_ptr<Destination> CurrentDestination(std::string* error) {
 // sharing pins this operation to the opened object until its handle closes;
 // rotation/replacement can then proceed between operations, including when
 // other processes are idle. No cache lock is held across a mutex wait.
-bool OpenFile(const Destination& destination, Handle* file, std::string* error) {
-  file->value = CreateFileW(destination.path.c_str(), GENERIC_READ | GENERIC_WRITE,
+bool OpenFile(const Destination& destination, Handle* file, std::string* error, DWORD access) {
+  file->value = CreateFileW(destination.path.c_str(), access,
                             FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
                             FILE_ATTRIBUTE_NORMAL, nullptr);
   if (file->value == INVALID_HANDLE_VALUE) {
@@ -460,7 +460,8 @@ void Record(int buffer, int priority, const char* tag, const char* text) {
   if (!lock.held) return;
   // Declared after Lock: close the data handle before releasing the mutex.
   Handle file;
-  if (!OpenFile(*destination, &file, nullptr)) return;
+  // Appends need the size and rollback ability, never the previous log contents.
+  if (!OpenFile(*destination, &file, nullptr, GENERIC_WRITE | FILE_READ_ATTRIBUTES)) return;
   LARGE_INTEGER size{};
   if (!GetFileSizeEx(file.value, &size) || size.QuadPart < 0) return;
   if (size.QuadPart > kLimit - static_cast<int64_t>(header.size)) {
@@ -488,7 +489,7 @@ bool Read(std::vector<Entry>* entries, std::string* error) {
   Lock lock(destination->mutex.value);
   if (!lock.held) { if (error) *error = "cannot lock the log"; return false; }
   Handle file;
-  if (!OpenFile(*destination, &file, error)) return false;
+  if (!OpenFile(*destination, &file, error, GENERIC_READ | GENERIC_WRITE)) return false;
   LARGE_INTEGER size{};
   if (!GetFileSizeEx(file.value, &size) || size.QuadPart > kLimit || size.QuadPart < 0) {
     if (error) *error = "invalid log size";
@@ -524,7 +525,7 @@ bool Clear(std::string* error) {
   Lock lock(destination->mutex.value);
   if (!lock.held) { if (error) *error = "cannot lock the log"; return false; }
   Handle file;
-  if (!OpenFile(*destination, &file, error)) return false;
+  if (!OpenFile(*destination, &file, error, GENERIC_READ | GENERIC_WRITE)) return false;
   if (!Truncate(file.value)) { if (error) *error = "cannot clear the log"; return false; }
   return true;
 }

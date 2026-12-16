@@ -17,6 +17,7 @@ using LPSECURITY_ATTRIBUTES = void*;
 #define INVALID_HANDLE_VALUE reinterpret_cast<HANDLE>(static_cast<intptr_t>(-1))
 constexpr BOOL FALSE = 0, TRUE = 1;
 constexpr DWORD INFINITE = 0xffffffff, WAIT_OBJECT_0 = 0, WAIT_ABANDONED = 0x80;
+constexpr DWORD FILE_READ_ATTRIBUTES = 0x80;
 constexpr DWORD GENERIC_READ = 1, GENERIC_WRITE = 2, FILE_SHARE_READ = 1, FILE_SHARE_WRITE = 2;
 constexpr DWORD OPEN_ALWAYS = 4, FILE_ATTRIBUTE_NORMAL = 0x80, FILE_BEGIN = 0;
 struct SRWLOCK { std::shared_mutex lock; };
