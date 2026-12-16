@@ -138,9 +138,19 @@ void Log(const char* call, HRESULT hr) {
           static_cast<unsigned long>(hr));
 }
 
-// The signed-in user (the system server's token) as a WinBio identity.
+std::atomic<PSID> desktop_account{nullptr};
+
+// Enrollment enumeration and verification must use exactly the same account.
 bool CurrentUser(WinbioIdentity* identity) {
   ZeroMemory(identity, sizeof(*identity));
+  if (PSID account = desktop_account.load()) {
+    const DWORD length = GetLengthSid(account);
+    if (length > sizeof(identity->value.sid.data) ||
+        !CopySid(length, identity->value.sid.data, account)) return false;
+    identity->type = kIdTypeSid;
+    identity->value.sid.size = length;
+    return true;
+  }
   HANDLE token = nullptr;
   if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
   union {
@@ -955,6 +965,12 @@ int ReaderAvailability(const WinbioApi* api, HRESULT* hr) {
 }
 
 }  // namespace
+
+bool BindDesktop(PSID account) {
+  if (!account || !IsValidSid(account) || GetLengthSid(account) > SECURITY_MAX_SID_SIZE) return false;
+  PSID expected = nullptr;
+  return desktop_account.compare_exchange_strong(expected, account) || expected == account;
+}
 
 int Availability(HRESULT* hr) {
   return ReaderAvailability(Api(), hr);

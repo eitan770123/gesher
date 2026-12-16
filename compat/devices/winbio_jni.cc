@@ -14,6 +14,8 @@
 #include "core_jni_helpers.h"
 #include "gesher_jni.h"
 #include "winbio_win.h"
+#include "../posix/src/binder_transport.h"
+#include "../usb_storage/protected_runtime_client.h"
 
 namespace android {
 
@@ -44,6 +46,16 @@ std::wstring Text(JNIEnv* env, jstring value, bool* present) {
                     static_cast<size_t>(env->GetStringLength(value)));
   env->ReleaseStringChars(value, chars);
   return text;
+}
+
+jboolean WindowsFingerprint_bindDesktop(JNIEnv*, jclass) {
+  if (!gesher::usb_storage::ProtectedRuntimeIsSystemServer()) return JNI_FALSE;
+  const auto* route = gesher::ProtectedBinderEndpoint();
+  DWORD session = 0;
+  if (!route || !route->authority_pid || !route->desktop_session ||
+      !ProcessIdToSessionId(GetCurrentProcessId(), &session) ||
+      session != route->desktop_session) return JNI_FALSE;
+  return fingerprint::BindDesktop(route->desktop_user) ? JNI_TRUE : JNI_FALSE;
 }
 
 jint WindowsFingerprint_availability(JNIEnv* env, jclass, jintArray hrOut) {
@@ -102,6 +114,7 @@ void WindowsFingerprint_release(JNIEnv*, jclass, jlong handle) {
 }
 
 const JNINativeMethod gMethods[] = {
+    {"nativeBindDesktop", "()Z", GESHER_JNI(WindowsFingerprint_bindDesktop)},
     {"nativeAvailability", "([I)I", GESHER_JNI(WindowsFingerprint_availability)},
     {"nativeStart",
      "(ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z[I)J",

@@ -601,6 +601,7 @@ struct WindowSearch {
 BOOL CALLBACK FindAppWindow(HWND hwnd, LPARAM lparam) {
   auto* search = reinterpret_cast<WindowSearch*>(lparam);
   if (hwnd == search->splash || !IsWindowVisible(hwnd)) return TRUE;
+  if (search->splash && IsIconic(hwnd)) return TRUE;
   if ((GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) != 0) return TRUE;
   wchar_t name[64];
   if (GetClassNameW(hwnd, name, 64) > 0 && std::wcscmp(name, kSplashClass) == 0) return TRUE;
@@ -837,6 +838,8 @@ HWND ShowSplash(Splash* splash) {
   HWND hwnd = CreateSplashWindow(splash, ww, wh, x, y);
   if (hwnd == nullptr) return nullptr;
   ShowWindow(hwnd, SW_SHOWNORMAL);
+  // STARTF_USESHOWWINDOW can override the first ShowWindow with SW_HIDE.
+  if (!IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_SHOWNORMAL);
   UpdateWindow(hwnd);
   EndHandover();
   return hwnd;
@@ -929,7 +932,9 @@ bool SplashWhileStarting(const std::wstring& here, const std::vector<std::wstrin
   if (plain && complete && existing.found && !existing.multiple) {
     RestoreRunningWindow(existing.found, here + L"\\dalvikvm.exe", splash.app_id);
   }
-  HWND hwnd = existing.found == nullptr ? ShowSplash(&splash) : nullptr;
+  // Minimized windows are visible to EnumWindows even if restore failed.
+  const bool restoring = existing.found && !existing.multiple && IsIconic(existing.found);
+  HWND hwnd = (!existing.found || restoring) ? ShowSplash(&splash) : nullptr;
   // The launcher ended, having started the activity (detached): its pid is no
   // longer the launch's.
   bool exited = false;
@@ -965,12 +970,14 @@ bool SplashWhileStarting(const std::wstring& here, const std::vector<std::wstrin
         if (GetForegroundWindow() == hwnd) SetForegroundWindow(app);
         break;
       }
+      if (restoring && now - start >= 10000) break;
       if (now - start >= kSplashTimeoutMs) break;
       if (exited && now - exited_at >= kSplashAfterDetachMs) break;
     }
     if (IsWindow(hwnd)) DestroyWindow(hwnd);
   }
   FreeSplash(&splash);
+  if (restoring) g_cancelled = false;  // Never cancel an existing task.
 
   if (g_cancelled) {
     // A detached launcher may have ended (the activity started) after the loop last
@@ -1807,6 +1814,17 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
 
   bool direct_control_panel = false;
   if (control_panel) {
+    // Signal the existing installed dashboard without starting another PowerShell VM.
+    if (!runner.inherit && args.size() <= 1 && Env(L"GESHER_PROFILE").empty() &&
+        Env(L"GESHER_PANEL_REOPEN").empty() && !IsFile(here + L"\\portable.marker") &&
+        !IsFile(Directory(here.c_str()) + L"\\portable.marker")) {
+      HANDLE show = OpenEventW(EVENT_MODIFY_STATE, FALSE, L"Local\\Gesher.ControlPanel.Show");
+      if (show) {
+        const BOOL sent = SetEvent(show);
+        CloseHandle(show);
+        if (sent) return 0;
+      }
+    }
     std::wstring cp_script = find_script(L"gesher-control-panel.ps1");
     if (!cp_script.empty()) {
       runner.script = cp_script;

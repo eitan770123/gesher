@@ -16,10 +16,11 @@ function Get-FileStamp([string] $path, [hashtable] $ReadStamps = $null) {
     return $stamp
 }
 
-function Get-StateStamp {
-    Sync-PrivateDesktopState
+function Get-StateStamp($Snapshot = @{}) {
+    $Snapshot.Status = Get-PrivateDeviceStatus
+    Sync-PrivateDesktopState -Background -Snapshot $Snapshot
     return (@(
-        Get-PrivateDeviceStatus
+        $Snapshot.Status
         if ($script:PrivateDesktop) { $script:PrivateMicrogLoaded }
         Get-PublicAppStamp
         Get-FileStamp (Join-Path $root 'data/system/gesher-device.ready')

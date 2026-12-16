@@ -116,12 +116,13 @@ function Refresh-Dashboard {
     # notices changes during a read when no notification arrives. App paths are
     # discovered by this refresh, so serialize the captured stamps only after
     # discovery instead of comparing the previous view's path set with the new one.
-    $stateStamp = Get-StateStamp
+    $snapshot = @{}
+    $stateStamp = Get-StateStamp $snapshot
     $appReadStamps = @{}
     # A transient read/render failure must leave a retry pending even when the files have
     # stopped changing. Commit the observed stamps only after the whole refresh succeeds.
     if (-not $script:LiveState.PendingSince) { Request-PanelMetadataRefresh }
-    Update-DeviceView (Get-DeviceStatus)
+    Update-DeviceView (Get-DeviceStatus $snapshot)
     Update-MicrogView (Get-MicrogStatus)
     if (Get-Command Update-CameraView -ErrorAction SilentlyContinue) { Update-CameraView }
     if (Get-Command Update-PcStorageView -ErrorAction SilentlyContinue) { Update-PcStorageView }
@@ -169,9 +170,10 @@ function Invoke-LiveRefreshTick {
     $now = [DateTime]::UtcNow
     if (-not $live.RecoveryAt -or $now -ge $live.RecoveryAt) {
         $live.RecoveryAt = $now.AddMilliseconds($script:LiveRefreshRecoveryMs)
-        $stamp = Get-StateStamp
+        $snapshot = @{}
+        $stamp = Get-StateStamp $snapshot
         $appsStamp = Get-AppFilesStamp
-        Update-DeviceView (Get-DeviceStatus)
+        Update-DeviceView (Get-DeviceStatus $snapshot)
         if (($stamp -ne $live.Stamp -or $appsStamp -ne $live.AppsStamp) -and -not $live.PendingSince) {
             Request-PanelMetadataRefresh
         }
@@ -186,6 +188,9 @@ function Invoke-LiveRefreshTick {
 function Invoke-PanelHeartbeat {
     if ($script:ActionState.Closed) { return }
     try { Complete-PanelAction } catch { }
+    if ($script:DesktopRead) {
+        try { Complete-PanelDesktopRead } catch { Write-PanelLog "desktop refresh: $($_.Exception.Message)" }
+    }
     try { Clear-PanelSpecialAccessWorkers } catch { }
     try { Invoke-PanelRequest } catch { }
     try { Invoke-PanelUpdateTick } catch {

@@ -345,14 +345,19 @@ public final class Main {
      */
     public static void bootstrapLaunchClient(String tag, String buildProp, String frameworkRes)
             throws Exception {
+        bootstrapLaunchClient(tag, buildProp, frameworkRes, false);
+    }
+
+    public static void bootstrapLaunchClient(String tag, String buildProp, String frameworkRes,
+            boolean operatorOnly) throws Exception {
         final String renderer = "GESHER_HWUI_RENDERER";
         if (System.getenv(renderer) != null) {
-            bootstrap(tag, buildProp, frameworkRes);
+            bootstrap(tag, buildProp, frameworkRes, operatorOnly);
             return;
         }
         android.system.Os.setenv(renderer, "skiacpu", false);
         try {
-            bootstrap(tag, buildProp, frameworkRes);
+            bootstrap(tag, buildProp, frameworkRes, operatorOnly);
         } finally {
             android.system.Os.unsetenv(renderer);
         }
@@ -365,6 +370,11 @@ public final class Main {
      */
     public static void bootstrap(String tag, String buildProp, String frameworkRes)
             throws Exception {
+        bootstrap(tag, buildProp, frameworkRes, false);
+    }
+
+    private static void bootstrap(String tag, String buildProp, String frameworkRes,
+            boolean operatorOnly) throws Exception {
         // 0. JCA providers that exist on Gesher's boot class path, and digests
         //    (Digests): before anything uses JCA.
         Digests.install();
@@ -419,6 +429,8 @@ public final class Main {
         }
         AssetManager.createSystemAssetsInZygoteLocked(false, frameworkRes);
 
+        // A private launch RPC never hosts app code, settings providers or WebViews.
+        if (operatorOnly) return;
         android.app.GesherSettingsContext.prepare();
 
         // 5. android.webkit.WebView on WebView2 (docs/webview.md): Gesher's

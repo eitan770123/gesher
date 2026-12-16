@@ -382,7 +382,7 @@ $script:LiveTimer.Add_Tick({
     }
 })
 
-# Initial load
+# Load the app list from local records while the desktop snapshot is in flight.
 Refresh-Dashboard
 $script:LiveTimer.Start()
 try { $window.ShowDialog() | Out-Null }

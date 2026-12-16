@@ -3,8 +3,8 @@
 # Dot-sourced by gesher-control-panel.ps1, so it shares the panel's script scope.
 
 # Helper to query device running state
-function Get-DeviceStatus {
-    $private = Get-PrivateDeviceStatus
+function Get-DeviceStatus($Snapshot) {
+    $private = if ($Snapshot -and $Snapshot.ContainsKey('Status')) { $Snapshot.Status } else { Get-PrivateDeviceStatus }
     if ($private) { return $private -eq 'ready' }
     # The ready file can outlive a crashed device, so the recorded system_server PID must be alive.
     $ready = Join-Path $root 'data/system/gesher-device.ready'

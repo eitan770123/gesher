@@ -15,6 +15,9 @@
 
 namespace gesher::devices::fingerprint {
 
+// The sealed Binder route owns this immutable SID for the process lifetime.
+bool BindDesktop(PSID account);
+
 // Availability, as WindowsFingerprintBackend.java.
 constexpr int kAvailable = 0;
 constexpr int kNoHardware = 1;

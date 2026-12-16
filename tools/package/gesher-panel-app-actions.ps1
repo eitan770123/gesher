@@ -6,7 +6,7 @@
 $script:OnAppLaunch = {
     param($pkg)
     if ($script:IsBusy) { return }
-    Start-Process -FilePath (Join-Path $here 'gesher-launch.exe') -ArgumentList 'launch', $pkg -WindowStyle Hidden
+    Start-Process -FilePath (Join-Path $here 'gesher-launch.exe') -ArgumentList 'launch', $pkg
 }
 
 # Standalone Android App Info UI; existing special access remains functional.

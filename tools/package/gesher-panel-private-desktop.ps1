@@ -21,15 +21,47 @@ function Invoke-PrivateDesktopCommand([string[]] $Arguments) {
     return $result
 }
 $script:PrivateMicrogLoaded = $null
-function Sync-PrivateDesktopState {
-    $script:PrivateMicrogLoaded = $null
+# Automatic refreshes must not hold the WPF thread while the operator VM starts.
+# Explicit setting changes still read back synchronously and discard any older snapshot.
+function Sync-PrivateDesktopState([switch] $Background, $Snapshot) {
     if (-not $script:PrivateDesktop) { return }
-    $status = Get-PrivateDeviceStatus
-    if ($status -eq 'stopped') { return }
-    $script:PrivateMicrogLoaded = $false
-    if ($status -ne 'ready') { return }
+    if (-not $Background -and $script:DesktopRead) {
+        $script:DesktopRead.Discard = $true
+    }
+    if ($Background -and $script:DesktopRead) { return }
+    if (-not $Background) { $script:PrivateMicrogLoaded = $null }
+    $status = if ($Snapshot) { $Snapshot.Status } else { Get-PrivateDeviceStatus }
+    if ($status -eq 'stopped') { $script:PrivateMicrogLoaded = $null; return }
+    if ($status -ne 'ready') { $script:PrivateMicrogLoaded = $false; return }
+    if ($Background) {
+        $info = [Diagnostics.ProcessStartInfo]::new((Join-Path $here 'gesher-app.exe'), 'desktop-state')
+        $info.UseShellExecute = $false
+        $info.CreateNoWindow = $true
+        $info.RedirectStandardOutput = $true
+        $info.RedirectStandardError = $true
+        try { $child = [Diagnostics.Process]::Start($info) }
+        catch { Write-PanelLog "desktop state: $($_.Exception.Message)"; return }
+        $script:DesktopRead = @{ Process=$child; Output=$child.StandardOutput.ReadToEndAsync()
+            ErrorText=$child.StandardError.ReadToEndAsync(); Discard=$false }
+        return
+    }
+    try { Set-PanelDesktopRecords @(Invoke-PrivateDesktopCommand @('desktop-state')) }
+    catch { Write-PanelLog "desktop state: $($_.Exception.Message)" }
+}
+function Complete-PanelDesktopRead {
+    $job = $script:DesktopRead
+    if (!$job -or !$job.Process.HasExited -or !$job.Output.IsCompleted -or !$job.ErrorText.IsCompleted) { return }
+    $script:DesktopRead = $null
     try {
-        $records = @(Invoke-PrivateDesktopCommand @('desktop-state'))
+        if ($job.Discard -or $job.Process.ExitCode -ne 0 -or $job.Output.IsFaulted) { return }
+        $old = $script:PrivateMicrogLoaded
+        Set-PanelDesktopRecords ($job.Output.Result -split '\r?\n')
+        if ($old -ne $script:PrivateMicrogLoaded) { Request-PanelMetadataRefresh }
+    } finally { $job.Process.Dispose() }
+}
+function Set-PanelDesktopRecords([string[]] $records) {
+    $script:PrivateMicrogLoaded = $false
+    try {
         [void][IO.Directory]::CreateDirectory($script:PanelRequestsDir)
         foreach ($record in $records) {
             $fields = $record -split "`t", 2

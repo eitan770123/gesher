@@ -190,7 +190,7 @@ public final class PrivateDeviceOperator {
                 String resources = root + "/framework/framework-res.apk";
                 // Launch and the follow-up public shortcut metadata query never draw windows.
                 if ("5".equals(arguments[0]) || "11".equals(arguments[0])) {
-                    Main.bootstrapLaunchClient("gesher-private-device", props, resources);
+                    Main.bootstrapLaunchClient("gesher-private-device", props, resources, "5".equals(arguments[0]));
                 } else {
                     Main.bootstrap("gesher-private-device", props, resources);
                 }

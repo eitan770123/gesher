@@ -32,8 +32,11 @@ final class WindowsFingerprint implements WindowsFingerprintBackend {
     /** The backend, or null when the natives are not in this runtime (host tests, old builds). */
     static WindowsFingerprint create() {
         try {
-            // WinBio verifies the process SID. Never verify the private service identity.
-            if (ProtectedRuntime.enabled()) return null;
+            // A private server must use its authority-bound desktop identity.
+            if (ProtectedRuntime.enabled() && !nativeBindDesktop()) {
+                SystemServer.log("fingerprint unavailable: no verified desktop binding");
+                return null;
+            }
             nativeAvailability(new int[1]);
             return new WindowsFingerprint();
         } catch (UnsatisfiedLinkError unavailable) {
@@ -119,6 +122,7 @@ final class WindowsFingerprint implements WindowsFingerprintBackend {
         }
     }
 
+    private static native boolean nativeBindDesktop();
     private static native int nativeAvailability(int[] hr);
 
     private static native long nativeStart(int pid, String title, String subtitle,
