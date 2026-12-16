@@ -262,7 +262,10 @@ public final class SystemServer {
         if (buildProp == null) buildProp = androidRoot + "/build.prop";
         if (frameworkRes == null) frameworkRes = androidRoot + "/framework/framework-res.apk";
 
-        Main.bootstrap(TAG, buildProp, frameworkRes);
+        // A persistent server spawns the window-owning apps in separate VMs.
+        // Restore the renderer environment before any child can inherit it.
+        if (persistent) Main.bootstrapLaunchClient(TAG, buildProp, frameworkRes);
+        else Main.bootstrap(TAG, buildProp, frameworkRes);
         final String vmCommandLine = Zygote.vmCommandLine(entryClass.getName());
         if (ProtectedRuntime.enabled()) ExternalStorageAccess.configureProtectedRuntime();
         if (launchInitialApk && (!ProtectedRuntime.enabled() || apks.size() != 1)) {

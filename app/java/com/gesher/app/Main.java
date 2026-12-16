@@ -339,7 +339,7 @@ public final class Main {
     }
 
     /**
-     * A launch client only sends the activity request. It never draws the app window.
+     * Launch clients and the persistent server never draw the app window.
      * Register its graphics natives without probing ANGLE. Keep an explicit renderer
      * override, and restore the environment before starting a server or an app.
      */
