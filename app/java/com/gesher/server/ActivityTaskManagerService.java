@@ -414,6 +414,7 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
         /** Same immutable app-task presentation as the package's other live processes. */
         boolean separateWindows;
         boolean ready;       // finishAttachApplication came
+        boolean prewarmed;   // host-requested, not yet used for an activity
         /** Told to exit (or dying): no longer handed out. Read without the lock (providers). */
         volatile boolean exiting;
         /** Removed by physical-death cleanup; checked by provider admission after authentication. */
@@ -2110,6 +2111,59 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
             if (previous == null) mVerifiedLifetime.remove(); else mVerifiedLifetime.set(previous);
             if (previousCreator == null) mVerifiedCreator.remove(); else mVerifiedCreator.set(previousCreator);
             Binder.restoreCallingIdentity(identity);
+        }
+    }
+
+    private static final long PREWARM_IDLE_MS = 90_000;
+    private boolean mPreparingProcess;
+
+    /**
+     * Explicit host request. Run Application initialization in the launcher's own
+     * process with ordinary component admission. No Activity, task or exit receipt
+     * is fabricated. The eventual launch still performs all normal start checks.
+     */
+    void prewarmForHost(String pkg) throws Exception {
+        if (mAm == null || !mAm.callers().isSystem()) throw new SecurityException("Host required");
+        ApkPackage owner = mPm.get(pkg);
+        if (owner == null || !owner.matchesEnabledApplication(0) || mPm.isRemovalPending(pkg)
+                || mPm.permissions().isReviewRequired(owner)) {
+            throw new IllegalStateException("Package unavailable for prewarming");
+        }
+        android.content.pm.ActivityInfo info = owner.launcherActivity(null);
+        if (!info.exported || info.permission != null || !info.enabled) {
+            throw new SecurityException("A public launcher activity is required");
+        }
+        String name = componentProcess(pkg, info.processName);
+        synchronized (this) {
+            if (mStarter == null || mDeviceStopping || mProtectedStops.containsKey(pkg)
+                    || mPreparingProcess) throw new IllegalStateException("Device busy");
+            ProcessRecord existing = processFor(pkg, name);
+            if (existing != null && existing.ready && existing.packageCode == owner
+                    && processBindingCurrent(existing)) return;
+            for (ProcessRecord other : mProcesses) {
+                if (other.prewarmed && !other.dead && !other.exiting)
+                    throw new IllegalStateException("Another app is already prepared");
+            }
+            mPreparingProcess = true;
+        }
+        try {
+            java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.atomic.AtomicBoolean ready = new java.util.concurrent.atomic.AtomicBoolean();
+            withProcess(owner, info.name, ApkPackage.ComponentKind.ACTIVITY, info.processName,
+                    "host prewarm", app -> {
+                        synchronized (this) {
+                            if (app.ready && !app.dead && !app.exiting && app.packageCode == owner
+                                    && processBindingCurrent(app)) {
+                                if (app.spawned && app.activities.isEmpty()) app.prewarmed = true;
+                                ready.set(true);
+                            }
+                        }
+                        done.countDown();
+                    }, done::countDown);
+            if (!done.await(20, java.util.concurrent.TimeUnit.SECONDS) || !ready.get())
+                throw new IllegalStateException("Application did not finish binding");
+        } finally {
+            synchronized (this) { mPreparingProcess = false; }
         }
     }
 
@@ -5260,8 +5314,12 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
                 continue;
             }
             long idle = now - p.lastActive;
-            if (idle < idleMs) continue;
-            if (!mAm.commitIdleReap(p, now, idleMs)) continue;
+            long timeout;
+            synchronized (this) {
+                timeout = p.prewarmed ? Math.min(idleMs, PREWARM_IDLE_MS) : idleMs;
+            }
+            if (idle < timeout) continue;
+            if (!mAm.commitIdleReap(p, now, timeout)) continue;
             mAm.processExiting(p);
             SystemServer.log("reaping: " + p + " is cached (no activity, nothing in use) and"
                     + " was idle for " + (idle / 1000) + " s");
@@ -5687,6 +5745,7 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
     }
 
     void attach(ActivityRecord r, ProcessRecord app) {
+        app.prewarmed = false;
         r.app = app;
         if (r.launchGeneration == null) r.launchGeneration = app.exitGeneration;
         app.activities.add(r);

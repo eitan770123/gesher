@@ -935,6 +935,11 @@ public final class SystemServer {
         }
 
         @Override
+        public void prewarm(String pkg) throws Exception {
+            mServices.atm.prewarmForHost(pkg);
+        }
+
+        @Override
         public GesherService.LaunchResult startActivityAndWait(android.content.Intent intent) {
             return mServices.atm.startActivityForHost(intent);
         }

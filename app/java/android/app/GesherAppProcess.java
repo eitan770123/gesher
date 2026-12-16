@@ -151,6 +151,9 @@ public final class GesherAppProcess {
             if (androidRoot == null || androidRoot.isEmpty()) androidRoot = "/system";
             com.gesher.app.Main.bootstrap(TAG, androidRoot + "/build.prop",
                     androidRoot + "/framework/framework-res.apk");
+            // Overlap font discovery with shell setup and the activity-service lookup.
+            dalvik.system.VMRuntime.getRuntime().setTargetSdkVersion(targetSdk);
+            com.gesher.app.fonts.SystemFontMap.prepareAsync();
             // Its windows group under the package's Start menu shortcut on the taskbar
             // ($GESHER_APP_USER_MODEL_ID, from the system server; docs/installer.md).
             com.gesher.app.shell.AppShell.applyProcessAppUserModelId(TAG);
@@ -197,8 +200,8 @@ public final class GesherAppProcess {
         // (ZygoteConnection: VMRuntime.setTargetSdkVersion): ART's rules for apps (such as
         // which static final fields JNI may still overwrite, as Typeface's font map
         // does) follow it.
-        dalvik.system.VMRuntime.getRuntime().setTargetSdkVersion(targetSdkVersion);
-        if (startSeq != 0) com.gesher.app.fonts.SystemFontMap.prepareAsync();
+        // A spawned process already did this before starting its font worker.
+        if (startSeq == 0) dalvik.system.VMRuntime.getRuntime().setTargetSdkVersion(targetSdkVersion);
         // The zygote's child starts its binder thread pool (ZygoteInit.nativeZygoteInit);
         // here two Java threads join it, before the server can call in.
         com.gesher.server.SystemServer.startBinderThreads("app", 2);

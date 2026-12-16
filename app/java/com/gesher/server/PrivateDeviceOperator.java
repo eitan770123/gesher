@@ -97,6 +97,14 @@ public final class PrivateDeviceOperator {
     private static int launch(GesherService.Client service, List<String> args) throws Exception {
         if (args.isEmpty()) throw new IllegalArgumentException("Missing launch target");
         String target = args.get(0);
+        if (args.size() >= 2 && "--prewarm".equals(args.get(1))) {
+            if (args.size() > 3 || (args.size() == 3 && !"--detach".equals(args.get(2))))
+                throw new IllegalArgumentException("Use launch PACKAGE --prewarm --detach");
+            String chosen = packageName(target);
+            service.prewarm(chosen);
+            System.out.println("prewarmed\t" + chosen);
+            return 0;
+        }
         String pkg = Files.isRegularFile(Path.of(target), LinkOption.NOFOLLOW_LINKS)
                 ? install(service, List.of(target), false) : packageName(target);
         String activity = null, shortcut = null, window = WindowMode.WINDOW, proxy = null;
@@ -129,7 +137,8 @@ public final class PrivateDeviceOperator {
         }
         if (shortcut != null && (activity != null || extras.getExtras() != null))
             throw new IllegalArgumentException("Shortcut and activity overrides cannot be combined");
-        PackageInfo installed = packages().getPackageInfo(pkg, 0L, 0);
+        android.content.pm.IPackageManager pm = packages();
+        PackageInfo installed = pm.getPackageInfo(pkg, 0L, 0);
         if (installed == null) {
             // Fixed public outcomes only. Private diagnostics stay on stderr.
             System.out.println("launch-failed\tmissing-package");
@@ -140,7 +149,7 @@ public final class PrivateDeviceOperator {
         GesherService.LaunchResult launch;
         if (shortcut != null) launch = service.startShortcutAndWait(pkg, shortcut);
         else {
-            Intent intent = Launcher.launchIntent(packages(), pkg, activity);
+            Intent intent = Launcher.launchIntent(pm, pkg, activity);
             if (activity == null) intent.addFlags(Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
             intent.putExtras(extras);
             launch = service.startActivityAndWait(intent);
@@ -179,7 +188,8 @@ public final class PrivateDeviceOperator {
             try {
                 String props = root + "/build.prop";
                 String resources = root + "/framework/framework-res.apk";
-                if ("5".equals(arguments[0])) {
+                // Launch and the follow-up public shortcut metadata query never draw windows.
+                if ("5".equals(arguments[0]) || "11".equals(arguments[0])) {
                     Main.bootstrapLaunchClient("gesher-private-device", props, resources);
                 } else {
                     Main.bootstrap("gesher-private-device", props, resources);

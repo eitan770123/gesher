@@ -55,6 +55,7 @@ public final class GesherService extends Binder {
     static final int PRIVATE_DATA = IBinder.FIRST_CALL_TRANSACTION + 21;
     static final int NETWORK_ACCESS = IBinder.FIRST_CALL_TRANSACTION + 22;
     static final int PUBLIC_SHELL = IBinder.FIRST_CALL_TRANSACTION + 23;
+    static final int PREWARM = IBinder.FIRST_CALL_TRANSACTION + 24;
 
     static final String EXIT_DESCRIPTOR = "com.gesher.ILaunchExit";
     static final int EXIT_STATUS = IBinder.FIRST_CALL_TRANSACTION;
@@ -100,6 +101,9 @@ public final class GesherService extends Binder {
         }
         default String networkAccess(String packageName, String operation) throws Exception {
             throw new UnsupportedOperationException("Network policy unavailable");
+        }
+        default void prewarm(String pkg) throws Exception {
+            throw new UnsupportedOperationException("Process prewarming unavailable");
         }
         default String publicShell(String packageName) throws Exception {
             throw new UnsupportedOperationException("Public shell metadata is unavailable");
@@ -184,7 +188,7 @@ public final class GesherService extends Binder {
     @Override
     protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
             throws RemoteException {
-        if (code < INSTALL || code > PUBLIC_SHELL) {
+        if (code < INSTALL || code > PREWARM) {
             return super.onTransact(code, data, reply, flags);
         }
         data.enforceInterface(DESCRIPTOR);
@@ -200,6 +204,13 @@ public final class GesherService extends Binder {
                     data.enforceNoDataAvail();
                     String result = mDevice.privateData(operation, value);
                     reply.writeNoException(); reply.writeString(result); return true;
+                }
+                case PREWARM: {
+                    String pkg = data.readString();
+                    data.enforceNoDataAvail();
+                    mDevice.prewarm(pkg);
+                    reply.writeNoException();
+                    return true;
                 }
                 case PUBLIC_SHELL: {
                     String packageName = data.readString();
@@ -427,6 +438,17 @@ public final class GesherService extends Binder {
         }
         public String networkAccess(String packageName, String operation) throws RemoteException {
             return twoStrings(NETWORK_ACCESS, packageName, operation);
+        }
+        public void prewarm(String pkg) throws RemoteException {
+            Parcel data = Parcel.obtain(), reply = Parcel.obtain();
+            try {
+                data.writeInterfaceToken(DESCRIPTOR);
+                data.writeString(pkg);
+                if (!mBinder.transact(PREWARM, data, reply, 0))
+                    throw new RemoteException("Device does not support prewarming");
+                reply.readException();
+                reply.enforceNoDataAvail();
+            } finally { data.recycle(); reply.recycle(); }
         }
         public String publicShell(String packageName) throws RemoteException {
             Parcel data = Parcel.obtain(), reply = Parcel.obtain();
