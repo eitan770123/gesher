@@ -860,15 +860,22 @@ public final class Launcher {
     private static boolean waitReady(Properties state, File ready) throws IOException {
         String pid = String.valueOf(Device.pid(state, Device.SYSTEM_SERVER));
         long deadline = SystemClock.uptimeMillis() + READY_TIMEOUT_MS;
-        long sleepMs = 25;
+        // Poll the small ready marker frequently while starting. Keep process
+        // identity checks on the existing backoff to limit Windows handle opens.
+        long checkDelay = 25;
+        long nextCheck = 0;
         while (SystemClock.uptimeMillis() < deadline) {
             if (ready.isFile() && pid.equals(new String(Files.readAllBytes(ready.toPath()),
                     StandardCharsets.UTF_8).trim())) {
                 return true;
             }
-            if (!Device.alive(state, Device.SYSTEM_SERVER)) return false;
-            SystemClock.sleep(sleepMs);
-            sleepMs = Math.min(200, sleepMs * 2);
+            long now = SystemClock.uptimeMillis();
+            if (now >= nextCheck) {
+                if (!Device.alive(state, Device.SYSTEM_SERVER)) return false;
+                nextCheck = now + checkDelay;
+                checkDelay = Math.min(200, checkDelay * 2);
+            }
+            SystemClock.sleep(Math.min(40, nextCheck - now));
         }
         return false;
     }
