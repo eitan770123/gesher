@@ -169,7 +169,7 @@ public final class SystemServer {
         for (ApkPackage current : selected) log(current.describe());
     }
 
-    private static void archiveLegacyKeyStores(List<ApkPackage> packages) {
+    private static void archiveLegacyKeyStores(List<ApkPackage> packages, List<ApkPackage> blocked) {
         // A desktop process that attaches after startup uses these published
         // package records without calling the ordinary process starter.
         packages.removeIf(owner -> {
@@ -178,6 +178,7 @@ public final class SystemServer {
                 return false;
             } catch (IOException failure) {
                 log("not admitting " + owner.packageName + ": " + failure.getMessage());
+                blocked.add(owner);
                 return true;
             }
         });
@@ -301,6 +302,7 @@ public final class SystemServer {
 
         // The packages, as PackageManagerService scans them at boot: the installed ones
         // (a persistent device's), then the APKs given here.
+        List<ApkPackage> blockedKeyStores = new ArrayList<>();
         List<ApkPackage> committed = persistent ? Installer.loadInstalled() : List.of();
         List<ApkPackage> packages = new ArrayList<>(committed);
         ApkPackage privateCore = null;
@@ -373,7 +375,7 @@ public final class SystemServer {
             identity.commit();
             if (!cohostOwner) {
                 preparePackageStorage(committed, packages);
-                archiveLegacyKeyStores(packages);
+                archiveLegacyKeyStores(packages, blockedKeyStores);
             }
             if (privateCore != null) {
                 if (packages.contains(privateCore)) {
@@ -393,7 +395,7 @@ public final class SystemServer {
                         }
                     }
                     packages.removeIf(p -> p.isSystemAddon() && !committed.contains(p));
-                    archiveLegacyKeyStores(fallback);
+                    archiveLegacyKeyStores(fallback, blockedKeyStores);
                     packages.addAll(fallback);
                 }
             }
@@ -433,6 +435,15 @@ public final class SystemServer {
         // No application process can observe a half-cleared installation after
         // a private authority restart. Recovery precedes on-demand admission.
         if (ProtectedRuntime.enabled()) {
+            if (persistent && protectedDevice) {
+                for (ApkPackage blocked : blockedKeyStores) {
+                    if (committed.contains(blocked) && !blocked.isSystemAddon()
+                            && blocked.uid() >= android.os.Process.FIRST_APPLICATION_UID
+                            && created.pm.get(blocked.packageName) == null) {
+                        created.pm.retainForDataClear(blocked);
+                    }
+                }
+            }
             PrivateDataActions.recover(created.pm);
             // A clear may commit and remove its Java journal just before the
             // authority exits. Reconcile the durable native directory identities

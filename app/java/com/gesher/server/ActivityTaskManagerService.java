@@ -5339,9 +5339,15 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
     /** Hold publication across retirement so the next process gets only the committed policy. */
     void withStoppedProtectedInstallation(ApkPackage expected, IsolationChange change)
             throws java.io.IOException {
+        withStoppedProtectedInstallation(expected, change, false);
+    }
+
+    void withStoppedProtectedInstallation(ApkPackage expected, IsolationChange change, boolean dataClear)
+            throws java.io.IOException {
         String name = expected.packageName;
         synchronized (this) {
-            if (!SystemServer.isProtectedDevice() || mPm.get(name) != expected
+            if (!SystemServer.isProtectedDevice()
+                    || (dataClear ? mPm.dataClearTarget(name) : mPm.get(name)) != expected
                     || mPm.isRemovalPending(name)) {
                 throw new IllegalStateException("Cannot change isolation for a retired installation");
             }

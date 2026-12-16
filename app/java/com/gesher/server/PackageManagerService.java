@@ -294,6 +294,22 @@ public final class PackageManagerService extends IPackageManager.Default {
 
     boolean isCohost() { return mCohost; }
 
+    // Boot-verified installations refused by the legacy archive are never published
+    // as runnable packages. Only explicit host data clearing and journal recovery
+    // can resolve this separate, server-local identity.
+    private final Map<String, ApkPackage> mClearOnly = new java.util.concurrent.ConcurrentHashMap<>();
+
+    synchronized void retainForDataClear(ApkPackage pkg) {
+        PackageEnabledStore store = enabledStore();
+        pkg.attachEnabledState(store, store.owner(pkg.packageName));
+        mClearOnly.put(pkg.packageName, pkg);
+    }
+
+    ApkPackage dataClearTarget(String name) {
+        ApkPackage current = get(name);
+        return current != null || mClearOnly == null ? current : mClearOnly.get(name);
+    }
+
     private synchronized PackageEnabledStore enabledStore() {
         if (mEnabledStore == null) {
             java.nio.file.Path system = new java.io.File(Device.dataDir(), "system").toPath();
@@ -344,6 +360,7 @@ public final class PackageManagerService extends IPackageManager.Default {
     synchronized void publishPrepared(ApkPackage p, Object publicationLock) {
         if (p.uidPending() || p.uid() < 0) throw new IllegalStateException("Package identity was not admitted");
         Map<String, ApkPackage> map = new LinkedHashMap<>(mPackages);
+        if (mClearOnly != null) mClearOnly.remove(p.packageName);
         map.put(p.packageName, p);
         Runnable permissions = mPermissions.publishPackage(p, () -> {
             publishPackages(map);

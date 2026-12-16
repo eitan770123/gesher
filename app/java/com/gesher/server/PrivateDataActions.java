@@ -99,7 +99,7 @@ final class PrivateDataActions {
                         !"committed".equals(journal.getProperty("phase")))
                     throw new IOException("Invalid maintenance recovery phase");
                 if ("committed".equals(journal.getProperty("phase"))) { remove(transaction); continue; }
-                ApkPackage pkg = packages.get(name(journal.getProperty("package")));
+                ApkPackage pkg = packages.dataClearTarget(name(journal.getProperty("package")));
                 if (pkg == null || !pkg.enabledStateOwner().equals(journal.getProperty("owner")))
                     throw new IOException("Maintenance recovery belongs to another installation");
                 List<String> expected = data(pkg, true).stream().map(path -> rootRelative(path)).toList();
@@ -213,7 +213,15 @@ final class PrivateDataActions {
                 Files.deleteIfExists(path); return "removed";
             }
             String name = name(value);
-            ApkPackage pkg = packages.get(name);
+            boolean clearing = "clear".equals(operation);
+            ApkPackage pkg = clearing ? packages.dataClearTarget(name) : packages.get(name);
+            if (clearing && pkg != null && packages.get(name) == null) {
+                String path = installer.codePaths().get(name);
+                if (path == null || pkg.isSystemAddon()
+                        || !new java.io.File(path, "base.apk").equals(new java.io.File(pkg.apkPath))) {
+                    throw new IllegalArgumentException("Retired data-clear target");
+                }
+            }
             if (pkg == null || packages.isRemovalPending(name) || pkg.uid() < android.os.Process.FIRST_APPLICATION_UID)
                 throw new IllegalArgumentException("No current installed application");
             if (!"clear".equals(operation) && !"snapshot".equals(operation))
@@ -235,7 +243,7 @@ final class PrivateDataActions {
                         if (admissionSafe && !Zygote.changeProtectedInstallation(pkg, false))
                             throw new IOException("Cannot restore installation admission");
                     }
-                });
+                }, clearing);
             } finally { Dexopt.packagesChanged(); }
             return result[0];
         }
