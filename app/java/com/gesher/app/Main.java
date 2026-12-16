@@ -339,6 +339,26 @@ public final class Main {
     }
 
     /**
+     * A launch client only sends the activity request. It never draws the app window.
+     * Register its graphics natives without probing ANGLE. Keep an explicit renderer
+     * override, and restore the environment before starting a server or an app.
+     */
+    public static void bootstrapLaunchClient(String tag, String buildProp, String frameworkRes)
+            throws Exception {
+        final String renderer = "GESHER_HWUI_RENDERER";
+        if (System.getenv(renderer) != null) {
+            bootstrap(tag, buildProp, frameworkRes);
+            return;
+        }
+        android.system.Os.setenv(renderer, "skiacpu", false);
+        try {
+            bootstrap(tag, buildProp, frameworkRes);
+        } finally {
+            android.system.Os.unsetenv(renderer);
+        }
+    }
+
+    /**
      * Steps 0-4 of starting a process, shared with com.gesher.server.SystemServer: JCA
      * providers and digests, the framework's natives, the system properties, the main
      * Looper and the framework's resources. {@code tag} prefixes the log line.

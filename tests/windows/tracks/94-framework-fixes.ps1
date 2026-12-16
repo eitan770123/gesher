@@ -102,6 +102,15 @@ Check 'network: gRPC trailers complete without an extra application read' {
   $http2UnaryOut
 } @('Http2DeviceSmoke passed:')
 
+foreach ($bootstrapCase in @('default', 'missing', 'override')) {
+  $bootstrapOut = FixesRun ($dvmFixes + @('gesher.services.LauncherBootstrapTest', $bootstrapCase)) 90
+  $bootstrapCode = $LASTEXITCODE
+  Check "launcher: renderer selection and restoration ($bootstrapCase)" {
+    if ($bootstrapCode -ne 0) { throw "Launcher bootstrap failed: $bootstrapOut" }
+    $bootstrapOut
+  } @("LauncherBootstrapTest passed: $bootstrapCase")
+}
+
 $launcherLogBoundsOut = FixesRun ($dvmFixes + 'gesher.services.LauncherLogBoundsTest') 90
 $launcherLogBoundsCode = $LASTEXITCODE
 Check 'launcher: Android file channels, UTF-8 tails and bounded diagnostic lines' {

@@ -314,7 +314,10 @@ public final class Launcher {
         if (frameworkRes == null) frameworkRes = androidRoot + "/framework/framework-res.apk";
         // The service-created private operator has already bootstrapped this
         // process. In particular, its main Looper must not be prepared twice.
-        if (!sAttachedPrivateDevice) Main.bootstrap(TAG, buildProp, frameworkRes);
+        if (!sAttachedPrivateDevice) {
+            if ("launch".equals(command)) Main.bootstrapLaunchClient(TAG, buildProp, frameworkRes);
+            else Main.bootstrap(TAG, buildProp, frameworkRes);
+        }
 
         switch (command) {
             case "network-access": {

@@ -176,8 +176,17 @@ public final class PrivateDeviceOperator {
             if (root == null) throw new IllegalStateException("Missing private runtime root");
             java.io.PrintStream desktopOutput = System.out;
             System.setOut(System.err);
-            try { Main.bootstrap("gesher-private-device", root + "/build.prop", root + "/framework/framework-res.apk"); }
-            finally { System.setOut(desktopOutput); }
+            try {
+                String props = root + "/build.prop";
+                String resources = root + "/framework/framework-res.apk";
+                if ("5".equals(arguments[0])) {
+                    Main.bootstrapLaunchClient("gesher-private-device", props, resources);
+                } else {
+                    Main.bootstrap("gesher-private-device", props, resources);
+                }
+            } finally {
+                System.setOut(desktopOutput);
+            }
             if (!ProtectedRuntime.enabled() || Process.myUid() != Process.SHELL_UID)
                 throw new SecurityException("Private operator requires service-created shell admission");
             int operation = Integer.parseInt(arguments[0]);
