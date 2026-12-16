@@ -1,11 +1,13 @@
 /* Copyright (C) 2026 The Gesher Authors. SPDX-License-Identifier: Apache-2.0 */
 // Host contracts for com.gesher.app.KeystoreWrap (ADR 0099). The production
-// KeystoreWrap is inserted unchanged apart from its package and imports; no
+// KeystoreWrap is compiled unchanged alongside this fixture; no
 // Android types are involved (javax.crypto only), so no boundary stand-ins
 // are needed. A TPM is not involved here either: the wrap/unwrap of the
 // master key is WindowsKeyWrap's job (keywrap_windows_test.cc covers it),
-// and this harness tests the GKS2 format, the wrap-file codec and the
+// and this harness tests the GKSE format, the wrap-file codec and the
 // tamper behavior with keys made here.
+package com.gesher.app;
+
 import java.io.*;
 import java.security.*;
 import java.util.*;
@@ -100,7 +102,7 @@ public final class KeyWrapContracts {
         } catch (GeneralSecurityException expected) {
             threw = true;
         }
-        check(threw, "a truncated GKS2 file is refused");
+        check(threw, "a truncated GKSE file is refused");
 
         byte[] gks1 = new byte[4 + body.length];
         gks1[0] = (byte) 0x47; gks1[1] = (byte) 0x4b; gks1[2] = (byte) 0x53; gks1[3] = (byte) 0x31;
@@ -111,7 +113,7 @@ public final class KeyWrapContracts {
         } catch (GeneralSecurityException expected) {
             threw = true;
         }
-        check(threw, "a GKS1 file is not accepted as GKS2");
+        check(threw, "a GKS1 file is not accepted as GKSE");
 
         // --- the master key ---------------------------------------------------
         check(master.getEncoded().length == 32, "a master key is 32 bytes");
@@ -164,5 +166,3 @@ public final class KeyWrapContracts {
         if (failures != 0) System.exit(1);
     }
 }
-
-// PRODUCTION_WRAP

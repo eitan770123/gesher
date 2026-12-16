@@ -307,6 +307,11 @@ toolchain's header version.
 
 ## Verification
 
+- `tools/test_key_wrap_contracts.py` runs the production GKSE codec on a host JVM
+  with temporary test keys. It checks authenticated encryption, malformed input
+  and the wrap-file format without using a hardware provider.
+- `tools/test_confirm_device_credential.py` checks the credential confirmation
+  lifecycle with a test backend. It cannot establish biometric strength.
 - `tests/biometrics/keywrap_windows_test.cc` exercises the native Windows
   boundary: key names, loading `ncrypt.dll`, provider availability and refusal
   without a TPM. Its scratch-key round trip runs only when a TPM is actually

@@ -308,6 +308,17 @@ jobs:
         run: |
           & .\hello-windows.exe
           if ($LASTEXITCODE -ne 0) { throw 'Windows Hello verifier contracts failed' }
+      - name: Build Windows TPM key wrapping contracts
+        if: ${{ !cancelled() }}
+        shell: cmd
+        run: cl /nologo /std:c++17 /EHsc /utf-8 /W4 /D_WIN32_WINNT=0x0A00 /Icompat\devices tests\biometrics\keywrap_windows_test.cc compat\devices\keywrap_win.cc /Fe:keywrap-windows.exe
+      - name: Windows key wrapping and provider availability
+        if: ${{ !cancelled() }}
+        timeout-minutes: 2
+        shell: pwsh
+        run: |
+          & .\keywrap-windows.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Windows key wrapping contracts failed' }
       - name: Build fingerprint prompt timer failure contracts without WinBio
         if: ${{ !cancelled() }}
         shell: cmd
@@ -941,6 +952,13 @@ jobs:
       - name: Biometric and device-credential auth service contracts (ADR 0091)
         if: matrix.group == 'java'
         run: python3 tools/test_auth_service_contracts.py --java-home "$JAVA_HOME"
+
+      - name: Confirm device credential contracts
+        if: matrix.group == 'java'
+        run: python3 tools/test_confirm_device_credential.py --java-home "$JAVA_HOME"
+      - name: Keystore envelope contracts
+        if: matrix.group == 'java'
+        run: python3 tools/test_key_wrap_contracts.py --java-home "$JAVA_HOME"
 
       - name: MediaDataSource adapter contracts with checked JNI and UBSan
         if: matrix.group == 'media'
