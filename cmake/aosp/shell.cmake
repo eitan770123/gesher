@@ -30,6 +30,11 @@ add_executable(gesher-launch WIN32 ${CMAKE_SOURCE_DIR}/compat/shell/gesher_launc
 target_compile_options(gesher-launch PRIVATE -Wall -Wextra -Werror -municode)
 target_link_options(gesher-launch PRIVATE -municode)
 target_link_libraries(gesher-launch PRIVATE user32 gdi32 shell32 ole32 advapi32 bcrypt)
+add_executable(launch_restore_test EXCLUDE_FROM_ALL
+  ${CMAKE_SOURCE_DIR}/tests/native/launch_restore_test.cc)
+set_property(TARGET launch_restore_test PROPERTY LINK_LIBRARIES "")
+target_compile_options(launch_restore_test PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(launch_restore_test PRIVATE user32 gdi32 shell32 ole32 advapi32 bcrypt)
 add_executable(desktop_shortcut_test EXCLUDE_FROM_ALL
   ${CMAKE_SOURCE_DIR}/tests/native/desktop_shortcut_test.cc
   ${CMAKE_SOURCE_DIR}/compat/shell/shell_win32.cc)

@@ -591,6 +591,8 @@ struct WindowSearch {
   const std::wstring* app_id;
   const std::vector<HWND>* before;  // the package not known: windows already shown
   HWND found;
+  bool unique = false;
+  bool multiple = false;
 };
 
 // The app's window: visible, top-level, not a tool window, with the app's
@@ -608,14 +610,42 @@ BOOL CALLBACK FindAppWindow(HWND hwnd, LPARAM lparam) {
   }
   std::wstring id = WindowAppUserModelId(hwnd);
   if (any ? id.compare(0, 11, L"Gesher.App.") != 0 : id != *search->app_id) return TRUE;
+  if (search->found != nullptr) {
+    search->multiple = true;
+    return FALSE;
+  }
   search->found = hwnd;
-  return FALSE;
+  return search->unique ? TRUE : FALSE;
 }
 
 HWND AppWindow(HWND splash, const std::wstring& app_id, const std::vector<HWND>& before) {
   WindowSearch search = {splash, &app_id, &before, nullptr};
   EnumWindows(FindAppWindow, reinterpret_cast<LPARAM>(&search));
   return search.found;
+}
+
+// The normal Android launch is already in flight. For a plain package click,
+// restore the one existing minimized window while the client starts. Never
+// infer an Android launch result from a window or wait on its UI thread.
+bool RestoreRunningWindow(HWND hwnd, const std::wstring& image, const std::wstring& id) {
+  if (!IsIconic(hwnd) || !IsWindowEnabled(hwnd) || GetWindow(hwnd, GW_OWNER) != nullptr ||
+      GetLastActivePopup(hwnd) != hwnd) return false;
+  wchar_t name[64];
+  if (!GetClassNameW(hwnd, name, 64) || std::wcscmp(name, L"GesherWindow") != 0) return false;
+  DWORD pid = 0;
+  if (!GetWindowThreadProcessId(hwnd, &pid) || !pid) return false;
+  HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+  if (!process) return false;
+  std::vector<wchar_t> path(32768);
+  DWORD length = static_cast<DWORD>(path.size());
+  const bool same = QueryFullProcessImageNameW(process, 0, path.data(), &length) &&
+      CompareStringOrdinal(path.data(), static_cast<int>(length),
+                           image.c_str(), -1, TRUE) == CSTR_EQUAL;
+  CloseHandle(process);
+  DWORD current = 0;
+  if (!same || !GetWindowThreadProcessId(hwnd, &current) || current != pid ||
+      !IsWindowVisible(hwnd) || !IsIconic(hwnd) || WindowAppUserModelId(hwnd) != id) return false;
+  return ShowWindowAsync(hwnd, SW_RESTORE) != FALSE;
 }
 
 BOOL CALLBACK CollectVisible(HWND hwnd, LPARAM lparam) {
@@ -891,7 +921,15 @@ bool SplashWhileStarting(const std::wstring& here, const std::vector<std::wstrin
   std::vector<HWND> before;
   if (splash.app_id.empty()) EnumWindows(CollectVisible, reinterpret_cast<LPARAM>(&before));
   // The app already has its window (it runs): no splash.
-  HWND hwnd = AppWindow(nullptr, splash.app_id, before) == nullptr ? ShowSplash(&splash) : nullptr;
+  const bool plain = args.size() == 2 && Lower(args[0]) == L"launch" &&
+      !splash.app_id.empty() && args[1].find_first_of(L"\\/:") == std::wstring::npos &&
+      !IsFile(args[1]) && Env(L"GESHER_PROFILE").empty();
+  WindowSearch existing = {nullptr, &splash.app_id, &before, nullptr, plain};
+  const BOOL complete = EnumWindows(FindAppWindow, reinterpret_cast<LPARAM>(&existing));
+  if (plain && complete && existing.found && !existing.multiple) {
+    RestoreRunningWindow(existing.found, here + L"\\dalvikvm.exe", splash.app_id);
+  }
+  HWND hwnd = existing.found == nullptr ? ShowSplash(&splash) : nullptr;
   // The launcher ended, having started the activity (detached): its pid is no
   // longer the launch's.
   bool exited = false;
