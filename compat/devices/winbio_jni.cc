@@ -12,12 +12,10 @@
 #include <string>
 
 #include "core_jni_helpers.h"
+#include "gesher_jni.h"
 #include "winbio_win.h"
 
 namespace android {
-
-int RegisterGesherNatives(JNIEnv* env, const char* className, const JNINativeMethod* methods,
-                          int count);  // services_natives.cc
 
 namespace {
 
@@ -27,11 +25,7 @@ namespace fingerprint = gesher::devices::fingerprint;
 constexpr jint kReasonNotForeground = 1;
 constexpr jint kReasonWindows = 2;
 
-void SetInt(JNIEnv* env, jintArray array, int index, jint value) {
-  if (array != nullptr && env->GetArrayLength(array) > index) {
-    env->SetIntArrayRegion(array, index, 1, &value);
-  }
-}
+using gesher::jni::SetIntElement;
 
 fingerprint::Verification* FromHandle(jlong handle) {
   return reinterpret_cast<fingerprint::Verification*>(static_cast<intptr_t>(handle));
@@ -55,7 +49,7 @@ std::wstring Text(JNIEnv* env, jstring value, bool* present) {
 jint WindowsFingerprint_availability(JNIEnv* env, jclass, jintArray hrOut) {
   HRESULT hr = S_OK;
   int availability = fingerprint::Availability(&hr);
-  SetInt(env, hrOut, 0, static_cast<jint>(hr));
+  SetIntElement(env, hrOut, 0, static_cast<jint>(hr));
   if (availability < 0) {
     ALOGW("fingerprint: availability query failed: HRESULT 0x%08lX",
           static_cast<unsigned long>(hr));
@@ -81,11 +75,11 @@ jlong WindowsFingerprint_start(JNIEnv* env, jclass, jint pid, jstring title, jst
   HRESULT hr = S_OK;
   fingerprint::Verification* v =
       fingerprint::Start(static_cast<DWORD>(pid), prompt, &failure, &hr);
-  SetInt(env, out, 0, static_cast<jint>(hr));
+  SetIntElement(env, out, 0, static_cast<jint>(hr));
   if (v == nullptr) {
     jint reason = failure == fingerprint::StartFailure::kNotForeground ? kReasonNotForeground
                                                                        : kReasonWindows;
-    SetInt(env, out, 1, reason);
+    SetIntElement(env, out, 1, reason);
     ALOGW("fingerprint: prompt for pid %d not shown: %s, HRESULT 0x%08lX",
           static_cast<int>(pid),
           reason == kReasonNotForeground ? "not in the foreground" : "Windows refused",
