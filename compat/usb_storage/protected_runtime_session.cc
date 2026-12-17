@@ -2404,6 +2404,19 @@ DWORD Session::Dispatch(Entry& entry, const wire::Request& request,
     return ChangeInstallation(entry, request, payload);
   if (request.operation == wire::Operation::kPrepareIsolation || request.operation == wire::Operation::kCommitIsolation)
     return Isolation(entry, request, payload);
+  // Non-consuming status query: foreground checks must never reap a child.
+  if (request.operation == wire::Operation::kLiveApp) {
+    if (!entry.system_server || !payload.empty() || !request.pid || !request.start_time ||
+        request.uid || request.target_sdk || request.flags || request.start_sequence ||
+        request.lifetime_milliseconds) return ERROR_ACCESS_DENIED;
+    reply->pid = request.pid;
+    reply->start_time = request.start_time;
+    Entry* app = Find(request.pid, request.start_time);
+    reply->running = app && app->initialized && app->parent == entry.registration &&
+        app->root_app == app->registration && !app->system_server && !app->operator_process &&
+        WaitForSingleObject(app->launch->process(), 0) == WAIT_TIMEOUT;
+    return ERROR_SUCCESS;
+  }
   if (request.operation == wire::Operation::kDesktopProcessAlive) {
     if (!entry.system_server || !payload.empty() || !request.pid || !request.start_time || request.uid ||
         request.target_sdk || request.flags || request.start_sequence || request.lifetime_milliseconds)

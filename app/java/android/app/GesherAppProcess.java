@@ -149,11 +149,9 @@ public final class GesherAppProcess {
             }
             String androidRoot = System.getenv("ANDROID_ROOT");
             if (androidRoot == null || androidRoot.isEmpty()) androidRoot = "/system";
-            com.gesher.app.Main.bootstrap(TAG, androidRoot + "/build.prop",
+            com.gesher.app.Main.bootstrapAppProcess(TAG, androidRoot + "/build.prop",
                     androidRoot + "/framework/framework-res.apk");
-            // Overlap font discovery with shell setup and the activity-service lookup.
             dalvik.system.VMRuntime.getRuntime().setTargetSdkVersion(targetSdk);
-            com.gesher.app.fonts.SystemFontMap.prepareAsync();
             // Its windows group under the package's Start menu shortcut on the taskbar
             // ($GESHER_APP_USER_MODEL_ID, from the system server; docs/installer.md).
             com.gesher.app.shell.AppShell.applyProcessAppUserModelId(TAG);

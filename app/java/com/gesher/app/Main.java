@@ -373,8 +373,18 @@ public final class Main {
         bootstrap(tag, buildProp, frameworkRes, false);
     }
 
+    public static void bootstrapAppProcess(String tag, String buildProp, String frameworkRes)
+            throws Exception {
+        bootstrap(tag, buildProp, frameworkRes, false, true);
+    }
+
     private static void bootstrap(String tag, String buildProp, String frameworkRes,
             boolean operatorOnly) throws Exception {
+        bootstrap(tag, buildProp, frameworkRes, operatorOnly, false);
+    }
+
+    private static void bootstrap(String tag, String buildProp, String frameworkRes,
+            boolean operatorOnly, boolean appProcess) throws Exception {
         // 0. JCA providers that exist on Gesher's boot class path, and digests
         //    (Digests): before anything uses JCA.
         Digests.install();
@@ -428,6 +438,9 @@ public final class Main {
             throw new IllegalStateException("framework-res.apk not found: " + frameworkRes);
         }
         AssetManager.createSystemAssetsInZygoteLocked(false, frameworkRes);
+        // Fonts can be read once native assets and locales are ready. Overlap this
+        // with SettingsContext, WebView provider registration and service discovery.
+        if (appProcess) com.gesher.app.fonts.SystemFontMap.prepareAsync();
 
         // A private launch RPC never hosts app code, settings providers or WebViews.
         if (operatorOnly) return;

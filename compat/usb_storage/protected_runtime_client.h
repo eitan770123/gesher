@@ -97,6 +97,8 @@ uint32_t ProtectedChildStatus(uint32_t pid, uint64_t start_time, uint32_t* exit_
                               bool* running);
 uint32_t ProtectedKill(uint32_t pid, uint64_t start_time);
 uint32_t ProtectedSignal(uint32_t pid, uint64_t start_time, int signal);
+// Returns zero unless the system server's registered child is still alive.
+uint64_t ProtectedLiveChildBirth(uint32_t pid);
 uint32_t ProtectedSignalChild(uint32_t pid, int signal);
 
 // Only the enrolled system_server can approve a specific, currently admitted

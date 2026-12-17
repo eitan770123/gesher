@@ -41,6 +41,7 @@ constexpr int kMaxFailedAttempts = 5;
 int Availability(HRESULT* hr);
 
 struct Prompt {
+  bool (*live_child)(DWORD) = nullptr;  // protected system server only
   const wchar_t* title;        // the app's, never null ("" if none)
   const wchar_t* subtitle;     // may be null
   const wchar_t* description;  // may be null

@@ -79,6 +79,11 @@ jlong WindowsFingerprint_start(JNIEnv* env, jclass, jint pid, jstring title, jst
   std::wstring negative_text = Text(env, negative, &has_negative);
   fingerprint::Prompt prompt;
   prompt.title = title_text.c_str();
+  if (gesher::usb_storage::ProtectedRuntimeIsSystemServer()) {
+    prompt.live_child = [](DWORD owner) {
+      return gesher::usb_storage::ProtectedLiveChildBirth(owner) != 0;
+    };
+  }
   prompt.subtitle = has_subtitle ? subtitle_text.c_str() : nullptr;
   prompt.description = has_description ? description_text.c_str() : nullptr;
   prompt.negative = has_negative ? negative_text.c_str() : nullptr;

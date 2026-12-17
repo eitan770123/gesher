@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "devsvc_win32.h"
 #include "device_admin_role.h"
+#include "../usb_storage/protected_runtime_client.h"
 
 #include <windows.h>
 #include <shellapi.h>
@@ -32,7 +33,17 @@ bool ForegroundProcess(uint32_t* pid, uint64_t* created) {
   DWORD thread = GetWindowThreadProcessId(window, &owner);
   if (thread == 0 || owner == 0) return false;
   HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, owner);
-  if (process == nullptr) return false;
+  if (process == nullptr) {
+    if (GetLastError() != ERROR_ACCESS_DENIED || !usb_storage::ProtectedRuntimeIsSystemServer())
+      return false;
+    const uint64_t birth = usb_storage::ProtectedLiveChildBirth(owner);
+    DWORD now = 0;
+    if (!birth || GetWindowThreadProcessId(window, &now) != thread ||
+        now != owner || GetForegroundWindow() != window) return false;
+    *pid = owner;
+    *created = birth;
+    return true;
+  }
   FILETIME start{}, exit{}, kernel{}, user{};
   DWORD current_owner = 0;
   // A PID alone is insufficient: an exited application's PID can be reused by

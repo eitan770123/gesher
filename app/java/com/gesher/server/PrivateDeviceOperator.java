@@ -138,8 +138,8 @@ public final class PrivateDeviceOperator {
         if (shortcut != null && (activity != null || extras.getExtras() != null))
             throw new IllegalArgumentException("Shortcut and activity overrides cannot be combined");
         android.content.pm.IPackageManager pm = packages();
-        PackageInfo installed = pm.getPackageInfo(pkg, 0L, 0);
-        if (installed == null) {
+        // Only existence is needed. Avoid marshalling the entire package on every click.
+        if (!pm.isPackageAvailable(pkg, 0)) {
             // Fixed public outcomes only. Private diagnostics stay on stderr.
             System.out.println("launch-failed\tmissing-package");
             throw new IllegalArgumentException("Package is not installed");

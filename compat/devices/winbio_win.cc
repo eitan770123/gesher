@@ -171,19 +171,27 @@ bool CurrentUser(WinbioIdentity* identity) {
 
 // The foreground top-level window of `pid`, checked as hello_win.cc's
 // ForegroundWindowOf (and clipboard_access.cc's ForegroundProcess) does.
-HWND ForegroundWindowOf(DWORD pid) {
+HWND ForegroundWindowOf(DWORD pid, bool (*live_child)(DWORD)) {
   HWND window = GetForegroundWindow();
   if (window == nullptr) return nullptr;
   DWORD owner = 0;
   DWORD thread = GetWindowThreadProcessId(window, &owner);
-  if (thread == 0 || owner != pid) return nullptr;
+  if (thread == 0 || owner != pid) {
+    Log("foreground PID mismatch", HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE));
+    return nullptr;
+  }
   HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, owner);
-  if (process == nullptr) return nullptr;
+  // A protected app can deny OpenProcess even to its Android system server.
+  // The runtime authority holds the original process handle and verifies birth.
+  const DWORD open_error = process ? ERROR_SUCCESS : GetLastError();
+  const bool alive = process ? WaitForSingleObject(process, 0) == WAIT_TIMEOUT
+      : open_error == ERROR_ACCESS_DENIED && live_child && live_child(owner);
+  if (!process && !alive) Log("foreground process unavailable", HRESULT_FROM_WIN32(open_error));
   DWORD current_owner = 0;
-  bool valid = WaitForSingleObject(process, 0) == WAIT_TIMEOUT &&
+  bool valid = alive &&
                GetWindowThreadProcessId(window, &current_owner) == thread &&
                current_owner == owner && GetForegroundWindow() == window;
-  CloseHandle(process);
+  if (process) CloseHandle(process);
   if (!valid) return nullptr;
   HWND root = GetAncestor(window, GA_ROOTOWNER);
   return root != nullptr ? root : window;
@@ -990,7 +998,7 @@ Verification* Start(DWORD pid, const Prompt& prompt, StartFailure* failure, HRES
     *hr = HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
     return nullptr;
   }
-  HWND owner = ForegroundWindowOf(pid);
+  HWND owner = ForegroundWindowOf(pid, prompt.live_child);
   if (owner == nullptr) {
     *failure = StartFailure::kNotForeground;
     return nullptr;

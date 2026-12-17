@@ -625,6 +625,33 @@ extern "C" __declspec(dllexport) uint32_t gesher_protected_runtime_signal_child(
   return ProtectedSignal(pid, time, signal);
 }
 
+// Read the executable's spawn receipts, not a DLL-local copy. A bare PID
+// cannot establish foreground ownership across AppContainer boundaries.
+extern "C" __declspec(dllexport) uint64_t gesher_live_child_birth(uint32_t pid) {
+  uint64_t time = 0;
+  {
+    auto& state = Local();
+    std::lock_guard lock(state.mutex);
+    const auto found = state.children.find(pid);
+    if (!state.initialized || !state.system_server || state.failed ||
+        found == state.children.end()) return 0;
+    time = found->second;
+  }
+  wire::Request request{};
+  request.operation = wire::Operation::kLiveApp;
+  request.pid = pid;
+  request.start_time = time;
+  wire::Reply reply{};
+  return Call(request, {}, &reply) == ERROR_SUCCESS && reply.running == 1 ? time : 0;
+}
+
+uint64_t ProtectedLiveChildBirth(uint32_t pid) {
+  using Query = uint64_t (*)(uint32_t);
+  auto query = reinterpret_cast<Query>(GetProcAddress(GetModuleHandleW(nullptr),
+                                                      "gesher_live_child_birth"));
+  return query ? query(pid) : 0;
+}
+
 uint32_t ProtectedSignalChild(uint32_t pid, int signal) {
   using Signal = uint32_t (*)(uint32_t, int);
   auto function = reinterpret_cast<Signal>(GetProcAddress(GetModuleHandleW(nullptr),

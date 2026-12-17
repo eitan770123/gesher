@@ -27,6 +27,7 @@
 #include "touchpad_pinch.h"
 #include "drop_target.h"
 #include "window_frame.h"
+#include "flat_caption.h"
 #include "../../locale/ui_locale.h"
 #include <gesher/binder_endpoint.h>
 #include <gesher/drop_mount.h>
@@ -412,6 +413,7 @@ void Window::Run(std::wstring title, int width, int height) {
                               GetModuleHandleW(nullptr), this);
   const DWORD create_error = hwnd == nullptr ? GetLastError() : 0;
   if (hwnd != nullptr && !popup_) {
+    window_presentation::PreferNativeCaption(hwnd);
     // GetSystemMenu creates the window's mutable menu on first use. Initialize
     // it on its own UI thread before publishing the HWND to desktop observers;
     // an external observer must only borrow the already-created native menu.
@@ -870,10 +872,13 @@ intptr_t Window::HandleMessage(unsigned msg, uintptr_t wparam, intptr_t lparam) 
     case WM_NCHITTEST:
       if (popup_) return -1;
       return window_presentation::FrameMessage(hwnd, msg, wparam, lparam);
+    case WM_SETTEXT:
+    case WM_SETICON:
     case WM_NCPAINT:
     case WM_NCACTIVATE: {
       if (popup_) return -1;
       LRESULT r = DefWindowProcW(hwnd, msg, wparam, lparam);
+      window_presentation::PaintFlatCaption(hwnd);
       PaintBackBar(hwnd);
       return r;
     }
@@ -886,6 +891,11 @@ intptr_t Window::HandleMessage(unsigned msg, uintptr_t wparam, intptr_t lparam) 
       return -1;
     case WM_NCMOUSEMOVE:
       if (popup_) return -1;
+      if (wparam == HTMINBUTTON || wparam == HTMAXBUTTON || wparam == HTCLOSE) {
+        TRACKMOUSEEVENT track = {sizeof track, TME_LEAVE | TME_NONCLIENT, hwnd, 0};
+        TrackMouseEvent(&track);
+      }
+      window_presentation::PaintFlatCaption(hwnd, static_cast<int>(wparam));
       if (wparam == static_cast<WPARAM>(window_presentation::kHitBack)) {
         TRACKMOUSEEVENT track = {sizeof track, TME_LEAVE | TME_NONCLIENT, hwnd, 0};
         TrackMouseEvent(&track);
@@ -896,6 +906,7 @@ intptr_t Window::HandleMessage(unsigned msg, uintptr_t wparam, intptr_t lparam) 
       return -1;
     case WM_NCMOUSELEAVE:
       if (popup_) return -1;
+      window_presentation::PaintFlatCaption(hwnd);
       SetBackState(hwnd, 0);
       return -1;
     case WM_NCLBUTTONDOWN:
