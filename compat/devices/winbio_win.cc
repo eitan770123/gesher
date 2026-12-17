@@ -21,6 +21,7 @@
 
 #include "../locale/ui_locale.h"
 #include "../windows/host_dialog_theme.h"
+#include "../hwui/window/flat_caption.h"
 
 namespace gesher::devices::fingerprint {
 
@@ -632,7 +633,7 @@ bool CreateControls(HWND dialog, Verification* v) {
                                         80, 22);
   } else {
     negative_button = GesherHostControl(dialog, 0, L"BUTTON", negative,
-                                        BS_OWNERDRAW | WS_TABSTOP, kIdNegative, 60, y, 80, 22);
+                                        BS_OWNERDRAW | WS_TABSTOP, kIdNegative, 12, y, 176, 22);
   }
   y += 30;
   if (title == nullptr || icon == nullptr || status == nullptr || negative_button == nullptr ||
@@ -666,6 +667,7 @@ INT_PTR CALLBACK PromptProc(HWND dialog, UINT message, WPARAM wparam, LPARAM lpa
       return FALSE;
     }
     GesherHostSetIcons(dialog, &v->icons);
+    window_presentation::PreferNativeCaption(dialog);
     BOOL animations = TRUE;
     SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0);
     v->animate = animations != FALSE && !v->theme.high_contrast;
@@ -689,6 +691,26 @@ INT_PTR CALLBACK PromptProc(HWND dialog, UINT message, WPARAM wparam, LPARAM lpa
   }
   if (v == nullptr) return FALSE;
   switch (message) {
+    case WM_NCPAINT:
+    case WM_NCACTIVATE: {
+      if (!window_presentation::ClassicFrame(dialog)) return FALSE;
+      LRESULT result = DefWindowProcW(dialog, message, wparam, lparam);
+      window_presentation::PaintFlatCaption(dialog);
+      SetWindowLongPtrW(dialog, DWLP_MSGRESULT, result);
+      return TRUE;
+    }
+    case WM_NCMOUSEMOVE:
+      if (wparam == HTCLOSE && window_presentation::ClassicFrame(dialog)) {
+        TRACKMOUSEEVENT track = {sizeof track, TME_LEAVE | TME_NONCLIENT, dialog, 0};
+        TrackMouseEvent(&track);
+        window_presentation::PaintFlatCaption(dialog, HTCLOSE);
+      } else {
+        window_presentation::PaintFlatCaption(dialog);
+      }
+      return FALSE;
+    case WM_NCMOUSELEAVE:
+      window_presentation::PaintFlatCaption(dialog);
+      return FALSE;
     case kMsgMismatch:
       if (v->terminal_displayed) return TRUE;
       SetLook(v, Look::kMismatch, GesherUiText(v->language, "fingerprint_not_recognized"));

@@ -53,7 +53,12 @@ inline void PaintFlatCaption(HWND hwnd, int hot = 0) {
   title.cbSize = sizeof(title);
   SendMessageW(hwnd, WM_GETTITLEBARINFOEX, 0, reinterpret_cast<LPARAM>(&title));
   RECT buttons[3] = {title.rgrect[2], title.rgrect[3], title.rgrect[5]};
-  for (auto& rect : buttons) {
+  // A modal dialog with a system menu has only the close button. Windows
+  // reports empty rectangles for its absent minimize and maximize buttons.
+  const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+  const int first = (style & (WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) ? 0 : 2;
+  for (int i = first; i < 3; ++i) {
+    RECT& rect = buttons[i];
     OffsetRect(&rect, -w.left, -w.top);
     if (rect.right <= rect.left || rect.left < 0 || rect.right > width ||
         rect.top < 0 || rect.bottom > top) return;
@@ -80,7 +85,7 @@ inline void PaintFlatCaption(HWND hwnd, int hot = 0) {
   FillRect(dc, &side, brush);
   side = {left + client.right, top, width, height};
   FillRect(dc, &side, brush);
-  side = {0, height - left, width, height};
+  side = {0, top + client.bottom, width, height};
   FillRect(dc, &side, brush);
   SetDCBrushColor(dc, RGB(176,184,195));
   FrameRect(dc, &bounds, brush);
@@ -90,8 +95,8 @@ inline void PaintFlatCaption(HWND hwnd, int hot = 0) {
   if (icon) DrawIconEx(dc, rtl ? width-left-pad-size : left+pad, cy-size/2,
                        icon, size, size, 0, nullptr, DI_NORMAL);
   int start = left + pad + (icon ? size + pad : 0);
-  RECT label{start, buttons[2].top, buttons[0].left - pad, buttons[2].bottom};
-  if (rtl) { label.left = buttons[0].right + pad; label.right = width - start; }
+  RECT label{start, buttons[2].top, buttons[first].left - pad, buttons[2].bottom};
+  if (rtl) { label.left = buttons[first].right + pad; label.right = width - start; }
   HFONT font = CreateFontW(-dip(13),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
       OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
   if (font) SelectObject(dc, font);
@@ -103,7 +108,7 @@ inline void PaintFlatCaption(HWND hwnd, int hot = 0) {
   const int hits[] = {HTMINBUTTON, HTMAXBUTTON, HTCLOSE};
   SelectObject(dc, GetStockObject(DC_PEN));
   SelectObject(dc, GetStockObject(NULL_BRUSH));
-  for (int i = 0; i < 3; ++i) {
+  for (int i = first; i < 3; ++i) {
     RECT r = buttons[i];
     int x = (r.left+r.right)/2, a = dip(5);
     if (hot == hits[i]) {
