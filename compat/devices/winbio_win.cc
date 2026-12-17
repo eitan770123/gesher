@@ -230,6 +230,9 @@ struct Verification {
   std::wstring title, subtitle, description, negative;
   bool credential_allowed = false;
   HWND owner = nullptr;
+  DWORD owner_pid = 0;
+  bool separate_window = false;
+  HRESULT presentation_error = HRESULT_FROM_WIN32(ERROR_CANNOT_MAKE);
   const WinbioApi* api = nullptr;
   ULONG session = 0;
   WinbioIdentity identity{};
@@ -581,6 +584,11 @@ void PlaceOverOwner(Verification* v) {
   SetWindowPos(v->dialog, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
+void PresentationError(Verification* v, const char* stage, DWORD error) {
+  v->presentation_error = HRESULT_FROM_WIN32(error ? error : ERROR_CANNOT_MAKE);
+  Log(stage, v->presentation_error);
+}
+
 bool CreateControls(HWND dialog, Verification* v) {
   GesherHostThemeInit(&v->theme, dialog);
   const bool rtl = GesherUiRtl(v->language) != 0;
@@ -653,7 +661,10 @@ INT_PTR CALLBACK PromptProc(HWND dialog, UINT message, WPARAM wparam, LPARAM lpa
     SetWindowLongPtrW(dialog, DWLP_USER, reinterpret_cast<LONG_PTR>(v));
     v->dialog = dialog;
     v->controls_ok = CreateControls(dialog, v);
-    if (!v->controls_ok) return FALSE;  // the prompt's thread destroys it
+    if (!v->controls_ok) {
+      PresentationError(v, "CreateControls", GetLastError());
+      return FALSE;
+    }
     GesherHostSetIcons(dialog, &v->icons);
     BOOL animations = TRUE;
     SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0);
@@ -670,7 +681,10 @@ INT_PTR CALLBACK PromptProc(HWND dialog, UINT message, WPARAM wparam, LPARAM lpa
     }
     // The owner watcher is required, unlike animation. PromptThread rejects an
     // incomplete initialization and destroys this dialog before starting the reader.
-    if (SetTimer(dialog, kTimerOwner, 500, nullptr) == 0) v->controls_ok = false;
+    if (SetTimer(dialog, kTimerOwner, 500, nullptr) == 0) {
+      PresentationError(v, "owner timer", GetLastError());
+      v->controls_ok = false;
+    }
     return FALSE;  // focus was set
   }
   if (v == nullptr) return FALSE;
@@ -736,9 +750,11 @@ INT_PTR CALLBACK PromptProc(HWND dialog, UINT message, WPARAM wparam, LPARAM lpa
           KillTimer(dialog, kTimerHold);
           Close(v);
           return TRUE;
-        case kTimerOwner:
-          // The app's window is gone (the app ended): end the prompt.
-          if (!IsWindow(v->owner)) {
+        case kTimerOwner: {
+          DWORD current_pid = 0;
+          if (!GetWindowThreadProcessId(v->owner, &current_pid) ||
+              (v->owner_pid && current_pid != v->owner_pid) ||
+              (v->separate_window && (IsIconic(v->owner) || !IsWindowVisible(v->owner)))) {
             RequestClose(v, kCanceled);
             return TRUE;
           }
@@ -757,6 +773,7 @@ INT_PTR CALLBACK PromptProc(HWND dialog, UINT message, WPARAM wparam, LPARAM lpa
             }
           }
           return TRUE;
+        }
       }
       break;
     case WM_COMMAND:
@@ -863,10 +880,13 @@ DWORD WINAPI PromptThread(void* parameter) {
     *at++ = 9;  // point size
     for (size_t i = 0; i < sizeof(font) / sizeof(font[0]); ++i) *at++ = font[i];
     GesherHostLoadIcons(&v->icons);
-    // Modeless and owned by the app's window: it stays above it without
-    // disabling a window of another process.
-    dialog = CreateDialogIndirectParamW(GetModuleHandleW(nullptr), tmpl, v->owner, PromptProc,
+    // Don't attach two protected processes' input queues through a Win32 owner.
+    // Keep the verified HWND for positioning, foreground and lifetime checks.
+    HWND parent = v->separate_window ? nullptr : v->owner;
+    SetLastError(ERROR_SUCCESS);
+    dialog = CreateDialogIndirectParamW(GetModuleHandleW(nullptr), tmpl, parent, PromptProc,
                                         reinterpret_cast<LPARAM>(v));
+    if (!dialog) PresentationError(v, "CreateDialogIndirectParamW", GetLastError());
     if (dialog != nullptr && !v->controls_ok) {
       DestroyWindow(dialog);
       dialog = nullptr;
@@ -878,9 +898,20 @@ DWORD WINAPI PromptThread(void* parameter) {
     SetEvent(v->ready);
     return 0;
   }
+  DWORD front_pid = 0;
+  if (v->separate_window &&
+      (!GetWindowThreadProcessId(GetForegroundWindow(), &front_pid) ||
+       front_pid != v->owner_pid || !IsWindow(v->owner))) {
+    PresentationError(v, "owner changed before presentation", ERROR_CANCELLED);
+    DestroyWindow(dialog);
+    GesherHostFreeIcons(&v->icons);
+    SetEvent(v->ready);
+    return 0;
+  }
   v->dialog_handle.store(dialog);
   PlaceOverOwner(v);
   ShowWindow(dialog, SW_SHOWNORMAL);
+  if (!IsWindowVisible(dialog)) ShowWindow(dialog, SW_SHOWNORMAL);
   // The framework gives samples to the focused process: take the foreground
   // from the app's window, as Gesher's consent dialogs do.
   if (!SetForegroundWindow(dialog)) {
@@ -889,6 +920,7 @@ DWORD WINAPI PromptThread(void* parameter) {
   }
   v->worker = CreateThread(nullptr, 0, VerifyThread, v, 0, nullptr);
   if (v->worker == nullptr) {
+    PresentationError(v, "CreateThread(VerifyThread)", GetLastError());
     DestroyWindow(dialog);
     MSG drain;
     while (PeekMessageW(&drain, nullptr, 0, 0, PM_REMOVE)) {
@@ -1011,6 +1043,8 @@ Verification* Start(DWORD pid, const Prompt& prompt, StartFailure* failure, HRES
   v->negative = prompt.negative != nullptr ? prompt.negative : L"";
   v->credential_allowed = prompt.credential_allowed;
   v->owner = owner;
+  v->owner_pid = pid;
+  v->separate_window = prompt.live_child != nullptr;
   v->language = GesherUiCurrentLanguage();
   if (!CurrentUser(&v->identity)) {
     *failure = StartFailure::kWindows;
@@ -1034,6 +1068,7 @@ Verification* Start(DWORD pid, const Prompt& prompt, StartFailure* failure, HRES
   v->ui_thread = v->ready != nullptr ? CreateThread(nullptr, 0, PromptThread, v, 0, nullptr)
                                      : nullptr;
   if (v->ui_thread != nullptr) WaitForSingleObject(v->ready, INFINITE);
+  else PresentationError(v, v->ready ? "CreateThread(PromptThread)" : "CreateEventW", GetLastError());
   if (v->ui_thread == nullptr || !v->shown) {
     if (v->ui_thread != nullptr) {
       WaitForSingleObject(v->ui_thread, INFINITE);
@@ -1042,7 +1077,7 @@ Verification* Start(DWORD pid, const Prompt& prompt, StartFailure* failure, HRES
     if (v->ready != nullptr) CloseHandle(v->ready);
     CloseReader(v);
     *failure = StartFailure::kWindows;
-    *hr = HRESULT_FROM_WIN32(ERROR_CANNOT_MAKE);
+    *hr = v->presentation_error;
     Drop(v);
     return nullptr;
   }

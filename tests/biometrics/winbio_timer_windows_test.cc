@@ -158,10 +158,29 @@ void FailedOwnerTimer() {
   if (dialog == nullptr) return;
   Check(RequestedTimer(kTimerOwner, 500) && !v.controls_ok,
         "a failed required owner timer reports initialization failure to PromptThread");
+  Check(v.presentation_error == HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_MEMORY),
+        "the owner timer's original error survives presentation failure");
   // PromptThread destroys a dialog whose initialization failed, before it starts
   // VerifyThread. This fixture exercises the returned signal and WM_DESTROY only.
   DisposePrompt(dialog);
   CheckClosed(dialog, v, "destroying a rejected initialization releases the partial prompt");
+}
+
+void DetachedPromptChecksOwner() {
+  Reset();
+  Verification v;
+  v.separate_window = true;
+  v.owner_pid = GetCurrentProcessId();
+  HWND dialog = CreatePrompt(&v);
+  if (dialog == nullptr) return;
+  HWND hidden = CreateWindowExW(0, L"STATIC", L"Hidden fixture", WS_POPUP,
+                                0, 0, 20, 20, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+  Check(hidden != nullptr, "the owner fixture exists");
+  v.owner = hidden;
+  SendMessageW(dialog, WM_TIMER, kTimerOwner, 0);
+  Check(v.requested.load() == kCanceled, "a separate prompt cancels when the owner is hidden");
+  if (hidden) DestroyWindow(hidden);
+  DisposePrompt(dialog);
 }
 
 void FailedHold(int result, UINT delay, Look look) {
@@ -236,6 +255,7 @@ void WithoutAnimation() {
 int main() {
   FailedFadeIn();
   FailedOwnerTimer();
+  DetachedPromptChecksOwner();
   FailedHold(kVerified, kHoldVerifiedMs, Look::kVerified);
   FailedHold(kLockout, kHoldLockoutMs, Look::kLockout);
   FailedFadeOut();
