@@ -1375,6 +1375,14 @@ public final class AuthServiceContracts {
     }
 
     static void nativeReleaseOwnership() throws Exception {
+        int probes = FingerprintNative.probes;
+        WindowsFingerprint features = WindowsFingerprint.create();
+        check(features != null && features.availability() == WindowsFingerprintBackend.AVAILABLE
+                && WindowsFingerprint.create() != null && FingerprintNative.probes == probes + 1,
+                "package discovery and service registration share one reader probe");
+        ProtectedRuntime.protectedMode = true;
+        check(WindowsFingerprint.create() == null, "warm cache cannot bypass desktop binding");
+        ProtectedRuntime.protectedMode = false;
         for (boolean earlierCancel : new boolean[] {false, true}) {
             FingerprintNative.Call call = FingerprintNative.prepare();
             CountDownLatch completed = new CountDownLatch(1);
@@ -1474,7 +1482,12 @@ final class FingerprintNative {
         prepared = call;
         return call;
     }
-    static int availability(int[] hr) { hr[0] = 0; return WindowsFingerprintBackend.AVAILABLE; }
+    static int probes;
+    static int availability(int[] hr) {
+        ++probes;
+        hr[0] = 0;
+        return WindowsFingerprintBackend.AVAILABLE;
+    }
     static long start() { return prepared.handle; }
     static int next(long handle) {
         Call call = calls.get(handle);

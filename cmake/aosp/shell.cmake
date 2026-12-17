@@ -26,14 +26,16 @@ add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gesher_launch_icon.obj
     ${CMAKE_SOURCE_DIR}/tools/package/gesher.ico
   VERBATIM)
 add_executable(gesher-launch WIN32 ${CMAKE_SOURCE_DIR}/compat/shell/gesher_launch.cc
+  ${CMAKE_SOURCE_DIR}/compat/usb_storage/private_device_client.cc
   ${CMAKE_CURRENT_BINARY_DIR}/gesher_launch_icon.obj)
-target_compile_options(gesher-launch PRIVATE -Wall -Wextra -Werror -municode)
+target_compile_options(gesher-launch PRIVATE -Wall -Wextra -Werror -municode -fexceptions)
 target_link_options(gesher-launch PRIVATE -municode)
 target_link_libraries(gesher-launch PRIVATE user32 gdi32 shell32 ole32 advapi32 bcrypt)
 add_executable(launch_restore_test EXCLUDE_FROM_ALL
+  ${CMAKE_SOURCE_DIR}/compat/usb_storage/private_device_client.cc
   ${CMAKE_SOURCE_DIR}/tests/native/launch_restore_test.cc)
 set_property(TARGET launch_restore_test PROPERTY LINK_LIBRARIES "")
-target_compile_options(launch_restore_test PRIVATE -Wall -Wextra -Werror)
+target_compile_options(launch_restore_test PRIVATE -Wall -Wextra -Werror -fexceptions)
 target_link_libraries(launch_restore_test PRIVATE user32 gdi32 shell32 ole32 advapi32 bcrypt)
 add_executable(desktop_shortcut_test EXCLUDE_FROM_ALL
   ${CMAKE_SOURCE_DIR}/tests/native/desktop_shortcut_test.cc

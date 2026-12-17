@@ -53,6 +53,7 @@ inline bool Valid(PrivateDeviceOperation op, size_t count) {
     case PrivateDeviceOperation::kLaunch: return count >= 1 && count <= 32;
     case PrivateDeviceOperation::kUninstall:
     case PrivateDeviceOperation::kClearData: return count == 1;
+    case PrivateDeviceOperation::kOwnsWindowProcess:
     case PrivateDeviceOperation::kBackup: return count == 2;
   }
   return false;

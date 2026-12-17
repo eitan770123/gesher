@@ -108,7 +108,8 @@ DWORD CallPrivateDevice(const PrivateDeviceRequest& request, PrivateDeviceReply*
   if (config->dwServiceType != SERVICE_WIN32_OWN_PROCESS || !config->lpServiceStartName ||
       _wcsicmp(config->lpServiceStartName, L"LocalSystem") != 0) return ERROR_ACCESS_DENIED;
   Handle pipe;
-  const ULONGLONG deadline = GetTickCount64() + 10 * 60 * 1000;
+  const bool window_check = request.operation == PrivateDeviceOperation::kOwnsWindowProcess;
+  const ULONGLONG deadline = GetTickCount64() + (window_check ? 75 : 10 * 60 * 1000);
   for (;;) {
     // GENERIC_WRITE includes FILE_APPEND_DATA, which NPFS interprets as
     // FILE_CREATE_PIPE_INSTANCE. The authority grants only client data access.
@@ -117,6 +118,7 @@ DWORD CallPrivateDevice(const PrivateDeviceRequest& request, PrivateDeviceReply*
         OPEN_EXISTING, FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
     if (pipe.value != INVALID_HANDLE_VALUE) break;
     status = GetLastError();
+    if (window_check) return status;
     if ((status != ERROR_PIPE_BUSY && status != ERROR_FILE_NOT_FOUND) ||
         GetTickCount64() >= deadline) return status;
     if (!WaitNamedPipeW(kPrivateDevicePipe, 1000)) {
@@ -150,7 +152,7 @@ DWORD CallPrivateDevice(const PrivateDeviceRequest& request, PrivateDeviceReply*
   // User operations (including a large installation or backup) have no
   // arbitrary wall-clock expiration after their bounded request transfer.
   // The retained service process still cancels this wait on authority exit.
-  const ULONGLONG reply_deadline = 0;
+  const ULONGLONG reply_deadline = window_check ? deadline : 0;
   if (status == ERROR_SUCCESS) status = Transfer(pipe.value, server.value,
       &result, sizeof(result), false, reply_deadline);
   if (status != ERROR_SUCCESS) return status;

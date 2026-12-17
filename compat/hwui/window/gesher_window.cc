@@ -835,6 +835,9 @@ intptr_t Window::HandleMessage(unsigned msg, uintptr_t wparam, intptr_t lparam) 
   e.time_ms = GetMessageTime();
   intptr_t popup_result = 0;
   if (HandlePopupMessage(msg, wparam, lparam, &popup_result)) return popup_result;
+  LRESULT caption_result = 0;
+  if (!popup_ && window_presentation::CaptionMouse(hwnd, msg, wparam, lparam, &caption_result))
+    return caption_result;
   switch (msg) {
     case WM_APP:
       DestroyWindow(hwnd);

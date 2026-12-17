@@ -200,19 +200,28 @@ class Authority {
     {
       auto found = realms_.find(key);
       if (found == realms_.end()) {
+        if (request.operation == PrivateDeviceOperation::kOwnsWindowProcess)
+          return ERROR_SERVICE_NOT_ACTIVE;
         if (realms_.size() >= 16) return ERROR_NOT_ENOUGH_QUOTA;
         found = realms_.emplace(key, std::make_shared<RealmState>()).first;
       }
       state = found->second;
     }
     manager_lock.unlock();
-    std::unique_lock state_lock(state->mutex);
+    std::unique_lock state_lock(state->mutex, std::defer_lock);
+    if (request.operation == PrivateDeviceOperation::kOwnsWindowProcess) {
+      if (!state_lock.try_lock()) return ERROR_BUSY;
+    } else {
+      state_lock.lock();
+    }
     manager_lock.lock();
     // A USB reservation may have won before this realm acquired its admission
     // lock. A reservation never waits behind a starting or stopping realm.
     if (reservation_.value) return ERROR_BUSY;
     manager_lock.unlock();
     if (state->realm && !state->realm->alive()) {
+      if (request.operation == PrivateDeviceOperation::kOwnsWindowProcess)
+        return ERROR_SERVICE_NOT_ACTIVE;
       const DWORD stopped = state->realm->Stop();
       const bool recoverable = state->realm->recoverable_stop_error(stopped);
       state->stop_error = stopped; state->realm.reset();
@@ -233,6 +242,9 @@ class Authority {
       }
       DWORD status = state->realm->Stop(); state->realm.reset(); state->stop_error = status; return status;
     }
+    // A speculative window check must never start a runtime.
+    if (request.operation == PrivateDeviceOperation::kOwnsWindowProcess && !state->realm)
+      return ERROR_SERVICE_NOT_ACTIVE;
     if (state->realm && request.legacy_documents_drive) return ERROR_ALREADY_INITIALIZED;
     if (!state->realm) {
       std::unique_ptr<PrivateDesktopRealm> created;

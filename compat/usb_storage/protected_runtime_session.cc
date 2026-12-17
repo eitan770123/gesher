@@ -3243,6 +3243,32 @@ DWORD Session::ExecuteOperator(const PrivateDeviceRequest& request, HANDLE calle
     reply->output = "ready\n"; return ERROR_SUCCESS;
   }
   if (request.operation == PrivateDeviceOperation::kShutdown) { SetEvent(stop_); return ERROR_SUCCESS; }
+  if (request.operation == PrivateDeviceOperation::kOwnsWindowProcess) {
+    // PrivateDeviceAuthority has already matched the caller's profile, user,
+    // desktop session and logon. Only answer for a live, initialized app root.
+    const std::wstring package = Wide(request.arguments[0]);
+    const std::u16string& digits = request.arguments[1];
+    if (!PackageName(package) || digits.empty() || digits.size() > 10 || digits.front() == u'0')
+      return ERROR_INVALID_PARAMETER;
+    uint64_t pid = 0;
+    for (char16_t c : digits) {
+      if (c < u'0' || c > u'9') return ERROR_INVALID_PARAMETER;
+      pid = pid * 10 + (c - u'0');
+    }
+    if (pid > UINT32_MAX) return ERROR_INVALID_PARAMETER;
+    std::unique_lock lock(mutex_, std::try_to_lock);
+    if (!lock.owns_lock()) return ERROR_SUCCESS;
+    for (const auto& pair : processes_) {
+      const Entry& app = *pair.second;
+      if (app.system_server || app.operator_process || app.fork_child || !app.initialized ||
+          app.root_app != app.registration || app.package != package || !app.launch ||
+          app.launch->pid() != pid || !app.start_time) continue;
+      if (WaitForSingleObject(app.launch->process(), 0) == WAIT_TIMEOUT)
+        reply->output = "owned\n";
+      break;
+    }
+    return ERROR_SUCCESS;
+  }
   std::vector<std::wstring> arguments;
   for (const auto& value : request.arguments) arguments.emplace_back(value.begin(), value.end());
   std::array<BYTE, 16> nonce{};

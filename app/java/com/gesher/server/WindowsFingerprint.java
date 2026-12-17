@@ -20,6 +20,9 @@ final class WindowsFingerprint implements WindowsFingerprintBackend {
     private static final int REASON_NOT_FOREGROUND = 1;
     /** Availability answers are cached this long (enumeration talks to the biometric service). */
     private static final long AVAILABILITY_CACHE_MS = 5000;
+    // Package discovery and the two auth services run in one system server.
+    // Share only reader availability. Every verification opens its own session.
+    private static final WindowsFingerprint READER = new WindowsFingerprint();
 
     private final Object mLock = new Object();
     private long mAvailabilityAt;
@@ -37,8 +40,10 @@ final class WindowsFingerprint implements WindowsFingerprintBackend {
                 SystemServer.log("fingerprint unavailable: no verified desktop binding");
                 return null;
             }
-            nativeAvailability(new int[1]);
-            return new WindowsFingerprint();
+            // Probe through the same cache used by PackageManager's immediate
+            // feature check, after validating the desktop on every entry.
+            READER.availability();
+            return READER;
         } catch (UnsatisfiedLinkError unavailable) {
             // The next log check can tell whether the sensor exists at all: without this,
             // a missing reader and missing natives look identical (both answer NO_HARDWARE).
@@ -60,7 +65,7 @@ final class WindowsFingerprint implements WindowsFingerprintBackend {
         if (value < AVAILABLE || value > NOT_ENROLLED) value = FAILED;
         synchronized (mLock) {
             mAvailability = value;
-            mAvailabilityAt = now == 0 ? 1 : now;
+            mAvailabilityAt = value == FAILED ? 0 : (now == 0 ? 1 : now);
         }
         return value;
     }

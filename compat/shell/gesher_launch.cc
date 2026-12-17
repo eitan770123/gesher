@@ -79,6 +79,7 @@
 #include <tlhelp32.h>
 #include "../locale/ui_locale.h"
 #include "../windows/host_dialog_theme.h"
+#include "../usb_storage/private_device_control.h"
 #include "apk_info_file.h"
 #include "desktop_shortcut_file.h"
 #include "launch_failure_text.h"
@@ -628,23 +629,46 @@ HWND AppWindow(HWND splash, const std::wstring& app_id, const std::vector<HWND>&
 // The normal Android launch is already in flight. For a plain package click,
 // restore the one existing minimized window while the client starts. Never
 // infer an Android launch result from a window or wait on its UI thread.
-bool RestoreRunningWindow(HWND hwnd, const std::wstring& image, const std::wstring& id) {
+bool IsPortable(const std::wstring& dir);
+
+bool ProtectedWindowProcess(DWORD pid, const std::wstring& package) {
+  using namespace gesher::usb_storage;
+  if (package.empty() || !pid) return false;
+  PrivateDeviceRequest request;
+  request.operation = PrivateDeviceOperation::kOwnsWindowProcess;
+  const auto number = std::to_wstring(pid);
+  request.arguments.emplace_back(package.begin(), package.end());
+  request.arguments.emplace_back(number.begin(), number.end());
+  PrivateDeviceReply reply;
+  return CallPrivateDevice(request, &reply) == ERROR_SUCCESS &&
+         reply.status == ERROR_SUCCESS && reply.output == "owned\n";
+}
+
+bool RestoreRunningWindow(HWND hwnd, const std::wstring& image, const std::wstring& id,
+                          const std::wstring& package = {}) {
   if (!IsIconic(hwnd) || !IsWindowEnabled(hwnd) || GetWindow(hwnd, GW_OWNER) != nullptr ||
       GetLastActivePopup(hwnd) != hwnd) return false;
   wchar_t name[64];
   if (!GetClassNameW(hwnd, name, 64) || std::wcscmp(name, L"GesherWindow") != 0) return false;
   DWORD pid = 0;
-  if (!GetWindowThreadProcessId(hwnd, &pid) || !pid) return false;
+  const DWORD thread = GetWindowThreadProcessId(hwnd, &pid);
+  if (!thread || !pid) return false;
   HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-  if (!process) return false;
-  std::vector<wchar_t> path(32768);
-  DWORD length = static_cast<DWORD>(path.size());
-  const bool same = QueryFullProcessImageNameW(process, 0, path.data(), &length) &&
-      CompareStringOrdinal(path.data(), static_cast<int>(length),
-                           image.c_str(), -1, TRUE) == CSTR_EQUAL;
-  CloseHandle(process);
+  bool same = false;
+  if (process) {
+    std::vector<wchar_t> path(32768);
+    DWORD length = static_cast<DWORD>(path.size());
+    same = QueryFullProcessImageNameW(process, 0, path.data(), &length) &&
+        CompareStringOrdinal(path.data(), static_cast<int>(length),
+                             image.c_str(), -1, TRUE) == CSTR_EQUAL;
+    CloseHandle(process);
+  } else if (GetLastError() == ERROR_ACCESS_DENIED && !package.empty() &&
+             AppUserModelId(package) == id) {
+    same = ProtectedWindowProcess(pid, package);
+  }
   DWORD current = 0;
-  if (!same || !GetWindowThreadProcessId(hwnd, &current) || current != pid ||
+  if (!same || GetWindowThreadProcessId(hwnd, &current) != thread || current != pid ||
+      !IsWindowEnabled(hwnd) || GetWindow(hwnd, GW_OWNER) || GetLastActivePopup(hwnd) != hwnd ||
       !IsWindowVisible(hwnd) || !IsIconic(hwnd) || WindowAppUserModelId(hwnd) != id) return false;
   return ShowWindowAsync(hwnd, SW_RESTORE) != FALSE;
 }
@@ -930,7 +954,8 @@ bool SplashWhileStarting(const std::wstring& here, const std::vector<std::wstrin
   WindowSearch existing = {nullptr, &splash.app_id, &before, nullptr, plain};
   const BOOL complete = EnumWindows(FindAppWindow, reinterpret_cast<LPARAM>(&existing));
   if (plain && complete && existing.found && !existing.multiple) {
-    RestoreRunningWindow(existing.found, here + L"\\dalvikvm.exe", splash.app_id);
+    RestoreRunningWindow(existing.found, here + L"\\dalvikvm.exe", splash.app_id,
+                         IsPortable(here) ? std::wstring() : args[1]);
   }
   // Minimized windows are visible to EnumWindows even if restore failed.
   const bool restoring = existing.found && !existing.multiple && IsIconic(existing.found);

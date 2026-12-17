@@ -690,6 +690,11 @@ INT_PTR CALLBACK PromptProc(HWND dialog, UINT message, WPARAM wparam, LPARAM lpa
     return FALSE;  // focus was set
   }
   if (v == nullptr) return FALSE;
+  LRESULT caption_result = 0;
+  if (window_presentation::CaptionMouse(dialog, message, wparam, lparam, &caption_result)) {
+    SetWindowLongPtrW(dialog, DWLP_MSGRESULT, caption_result);
+    return TRUE;
+  }
   switch (message) {
     case WM_NCPAINT:
     case WM_NCACTIVATE: {

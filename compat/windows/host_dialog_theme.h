@@ -12,6 +12,7 @@
 #define GESHER_HOST_DIALOG_THEME_H
 
 #include <windows.h>
+#include <string.h>
 #include <wchar.h>
 #include "nonclient_rtl.h"
 
@@ -56,7 +57,9 @@ static inline void GesherHostApplyCaption(HWND window) {
   HMODULE module = LoadLibraryExW(L"dwmapi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
   if (module == NULL) return;
   typedef HRESULT (WINAPI *SetAttribute)(HWND, DWORD, LPCVOID, DWORD);
-  SetAttribute set_attribute = (SetAttribute)GetProcAddress(module, "DwmSetWindowAttribute");
+  FARPROC address = GetProcAddress(module, "DwmSetWindowAttribute");
+  SetAttribute set_attribute = NULL;
+  memcpy(&set_attribute, &address, sizeof(set_attribute));
   if (set_attribute != NULL) {
     const DWORD corner = 2; /* DWMWCP_ROUND, Windows 11; ignored elsewhere. */
     const COLORREF caption = RGB(255, 255, 255);
