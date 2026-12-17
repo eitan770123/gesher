@@ -1,6 +1,46 @@
-# Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0
+﻿# Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0
 # Right-click actions for installed apps; reuses existing guarded App info and uninstall handlers.
 # Dot-source after OnAppDetails and OnAppUninstall have been defined.
+
+# Preparation runs the selected application's own code. Never infer consent from
+# a hover, recent usage or an installed-app scan. One selection per desktop.
+function Get-PanelWarmApp {
+    if (!$script:PrivateDesktop -or !$script:DesktopCache) { return }
+    $file = Join-Path $script:DesktopCache 'prepare-on-open.txt'
+    if ([IO.File]::Exists($file)) {
+        try {
+            $name = [IO.File]::ReadAllText($file)
+            if ($name -cmatch '\A[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)+\z') { return $name }
+        } catch { Write-PanelLog "Reading launch preference: $_" }
+    }
+}
+
+function Start-PanelWarmApp([string] $name) {
+    if (!$script:PrivateDesktop -or !$script:ViewState.Device -or $script:IsBusy -or
+        $name -cnotmatch '\A[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)+\z') { return }
+    $item = $script:ViewState.AppItems | Where-Object { $_.Package -ceq $name } | Select-Object -First 1
+    if (!$item -or $item.LaunchVisibility -ne [Windows.Visibility]::Visible) { return }
+    try {
+        if ($script:WarmProcess) {
+            if (!$script:WarmProcess.HasExited) { return }
+            $script:WarmProcess.Dispose()
+            $script:WarmProcess = $null
+        }
+        $info = [Diagnostics.ProcessStartInfo]::new((Join-Path $here 'gesher-app.exe'), "launch $name --prewarm --detach")
+        $info.UseShellExecute = $false
+        $info.CreateNoWindow = $true
+        $info.WorkingDirectory = $here
+        $script:WarmProcess = [Diagnostics.Process]::Start($info)
+    } catch { Write-PanelLog "Preparing app: $_" }
+}
+
+if ($script:PrivateDesktop -and $window) {
+    $window.Add_ContentRendered({
+        if ($script:WarmChecked) { return }
+        $script:WarmChecked = $true
+        try { Start-PanelWarmApp (Get-PanelWarmApp) } catch { Write-PanelLog "Preparing app: $_" }
+    })
+}
 
 function Show-GesherAppContextMenu([System.Windows.FrameworkElement] $target, [string] $package) {
     if ($script:IsBusy -or $script:ShowingAppInfo -or -not $target) { return }
@@ -35,6 +75,36 @@ function Show-GesherAppContextMenu([System.Windows.FrameworkElement] $target, [s
     })
 
     [void]$menu.Items.Add($info)
+    $item = $script:ViewState.AppItems | Where-Object { $_.Package -ceq $package } | Select-Object -First 1
+    if ($script:PrivateDesktop -and $script:DesktopCache -and $item -and
+        $item.LaunchVisibility -eq [Windows.Visibility]::Visible) {
+        $warm = [System.Windows.Controls.MenuItem]::new()
+        $warm.Style = $window.FindResource('GesherAppContextMenuItem')
+        $warm.Tag = $package
+        $chosen = (Get-PanelWarmApp) -ceq $package
+        $warm.Header = if ($chosen) {
+            if ($isHe) { 'ביטול הכנה מראש' } else { 'Stop preparing on panel open' }
+        } elseif ($isHe) { 'הכנה מראש בפתיחת הלוח' } else { 'Prepare when the panel opens' }
+        $warm.ToolTip = if ($isHe) {
+            'הכנה מריצה אפליקציה אחת ברקע כשהמכשיר פועל. בחירה חדשה מחליפה את הקודמת.'
+        } else { 'Runs one app in the background while the device is running. Replaces any previous choice.' }
+        $warm.Add_Click({
+            param($sender, $event)
+            $event.Handled = $true
+            $name = [string]$sender.Tag
+            $file = Join-Path $script:DesktopCache 'prepare-on-open.txt'
+            try {
+                if ((Get-PanelWarmApp) -ceq $name) {
+                    [IO.File]::Delete($file)
+                } else {
+                    [void][IO.Directory]::CreateDirectory($script:DesktopCache)
+                    [IO.File]::WriteAllText($file, $name)
+                    Start-PanelWarmApp $name
+                }
+            } catch { Write-PanelLog "Saving launch preference: $_" }
+        })
+        [void]$menu.Items.Add($warm)
+    }
     [void]$menu.Items.Add($remove)
     $menu.IsOpen = $true
 }
