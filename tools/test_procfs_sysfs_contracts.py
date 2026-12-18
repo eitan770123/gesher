@@ -68,6 +68,7 @@ def main() -> None:
                 "-Werror",
                 "-fno-exceptions",
                 "-static",
+                "-I", str(ROOT / "compat/posix/src"),
                 str(cpp),
                 "-o",
                 str(executable),

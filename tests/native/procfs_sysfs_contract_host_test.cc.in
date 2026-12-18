@@ -14,6 +14,8 @@
 #include <io.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include "mapped_file_name.h"
+#include <thread>
 
 #include <algorithm>
 #include <chrono>
@@ -198,6 +200,8 @@ static std::unique_ptr<DescriptorSnapshot> CaptureDescriptor(int fd) {
   snapshot->revocable = fd == revocable_boundary.fd;
   return snapshot;
 }
+// No drag-and-drop mount in this descriptor fixture.
+static std::wstring DropDescriptorPath(const std::unique_ptr<DescriptorSnapshot>&) { return {}; }
 static bool FileDescriptionIsRevocable(const std::unique_ptr<DescriptorSnapshot>& snapshot) {
   return snapshot && snapshot->revocable;
 }
@@ -244,6 +248,8 @@ static inline int MappedViewPrivate(const void*) { return -1; }
 namespace system_linker {
 inline constexpr char kPath[] = "/system/bin/linker64";
 static inline bool IsFile(const std::wstring&) { return false; }
+static inline bool IsMappedNtName(const std::wstring&) { return false; }
+static inline bool IsFileHandle(HANDLE) { return false; }
 static inline void EnsureMapped() {}
 }  // namespace system_linker
 
@@ -464,6 +470,17 @@ int main() {
   Check(Lookup(L"proc/self/cmdline", false).type == S_IFREG, "Lookup /proc/self/cmdline is file");
   Check(Lookup(L"proc/" + pid_w + L"/cmdline", false).type == S_IFREG, "Lookup /proc/<pid>/cmdline is file");
   Check(Lookup(L"proc/self/status", false).type == S_IFREG, "Lookup /proc/self/status is file");
+  std::wstring tid_path;
+  bool thread_status = false;
+  std::thread worker([&] {
+    const DWORD tid = GetCurrentThreadId();
+    tid_path = L"proc/" + std::to_wstring(tid) + L"/status";
+    const Node node = Lookup(tid_path, false);
+    thread_status = node.type == S_IFREG && node.tid == tid && node.file == "status";
+  });
+  worker.join();
+  Check(thread_status, "Lookup /proc/<tid>/status identifies the live worker");
+  Check(Lookup(tid_path, false).type == 0, "Lookup rejects an exited worker");
   Check(Lookup(L"proc/" + pid_w + L"/status", false).type == S_IFREG, "Lookup /proc/<pid>/status is file");
   Check(Lookup(L"proc/self/stat", false).type == S_IFREG, "Lookup /proc/self/stat is file");
   Check(Lookup(L"proc/" + pid_w + L"/stat", false).type == S_IFREG, "Lookup /proc/<pid>/stat is file");
