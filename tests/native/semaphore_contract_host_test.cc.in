@@ -39,6 +39,13 @@ static void WakeByAddressSingle(void* address) {
 }
 
 namespace gesher::bionic {
+// Platform boundary for this semaphore/count/deadline fixture. Real directed
+// signal delivery is tested separately; the wait here still uses a real futex.
+bool InterruptibleAddressWait(volatile void* address, const void* compare, size_t size,
+                              unsigned long milliseconds) {
+  return WaitOnAddress(const_cast<void*>(address), const_cast<void*>(compare), size,
+                       static_cast<DWORD>(milliseconds));
+}
 static bool fixed_clock;
 static LinuxTimespec realtime;
 static int64_t monotonic_ns;

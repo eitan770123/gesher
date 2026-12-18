@@ -2006,7 +2006,7 @@ class Env final : public A64::UserCallbacks {
            a < reinterpret_cast<uint64_t>(stack_base_) + kGuardSize;
   }
   void* host_fn() const { return host_fn_; }
-  uint64_t host_caller() const { return host_caller_; }
+  uint64_t host_caller() const { return host_caller_.load(std::memory_order_relaxed); }
 
  private:
   struct PendingHostCall {
@@ -2205,9 +2205,9 @@ class Env final : public A64::UserCallbacks {
     }
     // For fault reports: which host function the guest is in, called from where.
     void* saved_host_fn = host_fn_;
-    uint64_t saved_host_caller = host_caller_;
+    uint64_t saved_host_caller = host_caller();
     host_fn_ = fn;
-    host_caller_ = jit->GetRegister(30);
+    host_caller_.store(jit->GetRegister(30), std::memory_order_relaxed);
     counters_.host_calls.Bump();
     void* saved_sampled_fn = sampled_host_fn_.exchange(fn, std::memory_order_relaxed);
     int saved_running = t_guest_running;
@@ -2216,7 +2216,7 @@ class Env final : public A64::UserCallbacks {
     t_guest_running = saved_running;
     sampled_host_fn_.store(saved_sampled_fn, std::memory_order_relaxed);
     host_fn_ = saved_host_fn;
-    host_caller_ = saved_host_caller;
+    host_caller_.store(saved_host_caller, std::memory_order_relaxed);
     stack_cur_ = saved_stack_cur;
     jit->SetRegister(0, rax);
     jit->SetRegister(1, call.out_rdx);
@@ -2251,7 +2251,9 @@ class Env final : public A64::UserCallbacks {
   A64::Vector last_v1_{0, 0};
   uint64_t last_x1_ = 0;
   void* host_fn_ = nullptr;    // the host function of the innermost guest -> host call
-  uint64_t host_caller_ = 0;   // its guest return address (X30)
+  // The profiler samples this from another thread. Like sampled_host_fn_,
+  // it is an approximate diagnostic snapshot, not a synchronization flag.
+  std::atomic<uint64_t> host_caller_{0};  // its guest return address (X30)
   std::vector<size_t> ids_;    // jits_[i]'s exclusive monitor processor id
   bool used_before_ = false;   // a thread has had it (its TLS block is not fresh)
   bool event_ = false;         // the WFE event register (SEVL / SEV)
@@ -2889,6 +2891,15 @@ DWORD WINAPI ProfilerThread(void*) {
       ProfileState st;
     };
     std::vector<Hot> hot;
+    // A guest thread that made no host call and ran no guest code all period,
+    // inside a host function: what it is waiting in, and the guest code that
+    // called it. A program that stops making progress is found here.
+    struct Waiting {
+      DWORD tid;
+      void* host_fn;
+      uint64_t caller;
+    };
+    std::vector<Waiting> waiting;
     const double seconds = static_cast<double>(now - period_start) / 1000.0;
     period_start = now;
     const size_t threads = g_envs.size();
@@ -2903,6 +2914,10 @@ DWORD WINAPI ProfilerThread(void*) {
         Hot h{env->tid_, cpu, {}, env->last_syscall_.load(std::memory_order_relaxed), st};
         for (int i = 0; i < kProfileCounters; ++i) h.delta[i] = c[i] - st.base[i];
         hot.push_back(h);
+      }
+      if (c[0] == st.base[0] && c[7] == st.base[7]) {
+        void* fn = env->sampled_host_fn_.load(std::memory_order_relaxed);
+        if (fn != nullptr) waiting.push_back({env->tid_, fn, env->host_caller()});
       }
       st.period_user = st.user;
       std::memcpy(st.base, c, sizeof(c));
@@ -2952,6 +2967,14 @@ DWORD WINAPI ProfilerThread(void*) {
       PrintTop("guest pc  ", h.st.pcs, h.st.samples, 6);
       PrintTop("host call ", h.st.host_fns, h.st.samples, 4);
       PrintTop("host rip  ", h.st.rips, h.st.samples, 4);
+    }
+    for (const Waiting& w : waiting) {
+      const char* name = HostFunctionName(w.host_fn);
+      char label[96];
+      std::snprintf(label, sizeof(label), "  tid %lu: waiting all period in host call %s%s", w.tid,
+                    name != nullptr ? name : "", name != nullptr ? " " : "");
+      PrintWhere(label, reinterpret_cast<uint64_t>(w.host_fn));
+      PrintWhere("        called from guest ", w.caller);
     }
     std::fflush(stderr);
   }
