@@ -131,6 +131,20 @@ static inline int open(const char* p, int f, int m = 0) {
 
 namespace gesher {
 
+// Only the external storage and font aliases are configured in this fixture.
+enum class PathKind { kFile, kMissing };
+static PathKind MapPath(const char* path, std::wstring* windows) {
+  std::wstring name = Widen(path);
+  if (name.starts_with(L"/storage/emulated/0/"))
+    *windows = L"D:\\Custom Root\\media\\0" + name.substr(19);
+  else if (name.starts_with(L"/system/fonts/") || name == L"/system/etc/fonts.xml")
+    *windows = L"D:\\Android" + name.substr(7);
+  else
+    return PathKind::kMissing;
+  std::replace(windows->begin(), windows->end(), L'/', L'\\');
+  return PathKind::kFile;
+}
+
 static inline std::string LinuxPath(const wchar_t* windows) {
   std::wstring path = windows ? windows : L"";
   for (wchar_t& c : path) {
@@ -466,6 +480,15 @@ int main() {
   Check(Lookup(L"proc/self/auxv", false).type == S_IFREG, "Lookup /proc/self/auxv is file");
   Check(Lookup(L"proc/" + pid_w + L"/auxv", false).type == S_IFREG, "Lookup /proc/<pid>/auxv is file");
   Check(Lookup(L"proc/self/maps", false).type == S_IFREG, "Lookup /proc/self/maps is file");
+  Check(MappedAlias(L"D:\\Custom Root\\media\\0\\dir\\x86_64.bin") ==
+        "/storage/emulated/0/dir/x86_64.bin", "mapped storage alias preserves directory and ABI text");
+  Check(MappedAlias(L"D:\\Android\\fonts\\file.ttf") == "/system/fonts/file.ttf",
+        "mapped font has an openable alias");
+  Check(MappedAlias(L"D:\\Android\\etc\\fonts.xml") == "/system/etc/fonts.xml",
+        "mapped font configuration has an openable alias");
+  Check(MappedAlias(L"D:\\Unrelated\\media\\0\\dir\\x86_64.bin").empty() &&
+        MappedAlias(L"D:\\Gesher\\framework\\x86_64\\boot.oat").empty(),
+        "unrelated directories and unresolved boot paths keep the original mapping");
   Check(Lookup(L"proc/" + pid_w + L"/maps", false).type == S_IFREG, "Lookup /proc/<pid>/maps is file");
   Check(Lookup(L"proc/self/cmdline", false).type == S_IFREG, "Lookup /proc/self/cmdline is file");
   Check(Lookup(L"proc/" + pid_w + L"/cmdline", false).type == S_IFREG, "Lookup /proc/<pid>/cmdline is file");

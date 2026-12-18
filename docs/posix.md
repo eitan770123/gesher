@@ -254,7 +254,9 @@ closed three of this layer's leftovers:
   `SI_KERNEL` with 0; a misaligned access with `EFLAGS.AC` set raises no
   `SIGBUS` (Windows' own exception dispatch does not return then, before
   any handler of Gesher's runs; `bus` runs on Linux only).
-- `/proc/<pid>` exists only for this process; `/proc/self/maps` has no
+- `/proc/<pid>` exists only for this process. A live thread in that process
+  also has a directly addressable `/proc/<tid>` directory. The root listing
+  still includes only the process leader. `/proc/self/maps` has no
   `[anon:...]` names, and its device and inode fields are those `stat`
   reports for a mapped file (0 for anonymous memory). Its first read maps
   `/system/bin/linker64` (Gesher's ELF loader under Android's name, ADR 0096)
@@ -262,6 +264,9 @@ closed three of this layer's leftovers:
   a 64-bit device has its linker; `/proc/self/maps` and `/proc/self/fd` name
   that file `/system/bin/linker64`, as `realpath` does; changes through that
   name fail with `EROFS`.
+  For emulated storage and system fonts, `maps` and `map_files` prefer an
+  Android path when the current namespace resolves it to the exact Windows
+  path of the mapping. Filenames and CPU architecture names are preserved.
   For other mapped files, a Windows directory containing whitespace is shown
   through its existing 8.3 alias when Windows provides one without whitespace;
   the library's original basename stays intact. This lets native symbol

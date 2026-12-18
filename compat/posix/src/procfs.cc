@@ -628,6 +628,32 @@ std::string Statm() {
   return Format("%llu %llu 0 0 0 %llu 0\n", m.vsize / 4096, m.rss / 4096, m.private_bytes / 4096);
 }
 
+// Prefer a guest alias only when the production path resolver maps it back
+// to this exact file path. Both maps and map_files call MappedFile. Keep
+// original filenames and ISA directories even for translated processes.
+std::string MappedAlias(const std::wstring& windows) {
+  std::string candidate;
+  constexpr std::wstring_view media_root = L"\\media\\0\\";
+  const auto media = windows.find(media_root);
+  const auto fonts = windows.find(L"\\fonts\\");
+  if (media != std::wstring::npos) {
+    candidate = "/storage/emulated/0/" + Narrow(windows.c_str() + media + media_root.size());
+  } else if (fonts != std::wstring::npos) {
+    candidate = "/system" + Narrow(windows.c_str() + fonts);
+  } else if (windows.ends_with(L"\\etc\\fonts.xml")) {
+    candidate = "/system/etc/fonts.xml";
+  } else {
+    return {};
+  }
+  std::replace(candidate.begin(), candidate.end(), '\\', '/');
+  std::wstring resolved;
+  const int saved = errno;
+  const bool matches = MapPath(candidate.c_str(), &resolved) == PathKind::kFile &&
+                       resolved == windows;
+  errno = saved;
+  return matches ? candidate : std::string{};
+}
+
 // The path of the file mapped at `address`, as a Linux path; empty if none.
 std::string MappedFile(void* address) {
   std::wstring path = MappedNtFileName(address);
@@ -656,6 +682,7 @@ std::string MappedFile(void* address) {
       std::wstring windows = dm.drive + path.substr(t);
       // Gesher's ELF loader, by its Android name (system_linker.h).
       if (system_linker::IsFile(windows)) return system_linker::kPath;
+      if (auto alias = MappedAlias(windows); !alias.empty()) return alias;
       // GetMappedFileNameW returns the long name even if mmap opened an 8.3
       // alias. Native ART symbol resolvers commonly scan maps with sscanf's
       // %s (ADR 0086), so a space in the Windows profile hides libart.so from
