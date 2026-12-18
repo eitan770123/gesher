@@ -509,6 +509,28 @@ jobs:
         run: |
           & .\hello-windows.exe
           if ($LASTEXITCODE -ne 0) { throw 'Windows Hello verifier contracts failed' }
+      - name: Build fingerprint prompt timer failure contracts without WinBio
+        if: ${{ !cancelled() }}
+        shell: cmd
+        run: cl /nologo /std:c++17 /EHsc /W4 /WX /D_WIN32_WINNT=0x0A00 tests\biometrics\winbio_timer_windows_test.cc /Fe:winbio-timer-windows.exe user32.lib gdi32.lib advapi32.lib
+      - name: Fingerprint prompt cleanup with failed timer creation and hidden dialogs
+        if: ${{ !cancelled() }}
+        timeout-minutes: 2
+        shell: pwsh
+        run: |
+          & .\winbio-timer-windows.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Fingerprint prompt timer contracts failed' }
+      - name: Build asynchronous fingerprint lifecycle contracts without WinBio hardware
+        if: ${{ !cancelled() }}
+        shell: cmd
+        run: cl /nologo /std:c++17 /EHsc /W4 /WX /D_WIN32_WINNT=0x0A00 tests\biometrics\winbio_lifecycle_windows_test.cc /Fe:winbio-lifecycle-windows.exe user32.lib gdi32.lib advapi32.lib
+      - name: Fingerprint submission, cancellation and deferred callback ownership
+        if: ${{ !cancelled() }}
+        timeout-minutes: 2
+        shell: pwsh
+        run: |
+          & .\winbio-lifecycle-windows.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Fingerprint lifecycle contracts failed' }
       - name: Build actual Windows Hello prompt-owner contracts (ADR 0091)
         if: ${{ !cancelled() }}
         shell: cmd

@@ -1,15 +1,16 @@
 /* Copyright (C) 2026 The Gesher Authors. SPDX-License-Identifier: Apache-2.0 */
 // Host contracts for com.gesher.server.AuthService (ADR 0091). The production
-// AuthService, WindowsHello, WindowsHelloBackend and StandIn are inserted unchanged apart from
-// their package, imports and public class visibility; everything else here is a
-// boundary stand-in with android-16.0.0_r4's constant values. FakeBackend is an
-// isolated test double: production's only backend is WindowsHello. DeviceCredential (the
-// availability decision), ConfirmCredential (ACTION_CONFIRM_DEVICE_CREDENTIAL) and
-// OwnerWatch (the prompt's owner leaving the foreground) are production classes too.
+// AuthService, FingerprintService, backend interfaces and StandIn are inserted unchanged apart from
+// their package, imports and public class visibility. WindowsFingerprint keeps its
+// Java ownership code with JNI declarations replaced by the boundary below. Everything else is a
+// boundary stand-in with android-16.0.0_r4's constant values. Verifiers are isolated
+// doubles; these contracts do not exercise Windows, WinBio or real hardware.
 import java.lang.reflect.*;
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public final class AuthServiceContracts {
@@ -72,6 +73,21 @@ public final class AuthServiceContracts {
             return cancels::incrementAndGet;
         }
         void complete(int index, int result) { completions.get(index).onResult(result); }
+    }
+
+    static final class FakeFingerprint implements WindowsFingerprintBackend {
+        int availability = AVAILABLE;
+        final List<Request> requests = new ArrayList<>();
+        final List<Listener> listeners = new ArrayList<>();
+        final AtomicInteger cancels = new AtomicInteger();
+        public int availability() { return availability; }
+        public Verification verify(Request request, Listener listener) {
+            requests.add(request);
+            listeners.add(listener);
+            return cancels::incrementAndGet;
+        }
+        void fail(int index) { listeners.get(index).onFailedAttempt(); }
+        void complete(int index, int result) { listeners.get(index).onResult(result); }
     }
 
     static final List<String> events = new ArrayList<>();
@@ -143,6 +159,7 @@ public final class AuthServiceContracts {
     }
 
     static void fresh(boolean secure, boolean withBackend) {
+        SystemClock.testNow = -1;
         host = new TestHost();
         host.deviceSecure = secure;
         backend = withBackend ? new FakeBackend() : null;
@@ -279,6 +296,10 @@ public final class AuthServiceContracts {
         check(r.calls.isEmpty(), "a backend result is posted, not delivered on Windows' thread");
         host.drain();
         check(r.calls.equals(List.of("succeeded(1)")), "Verified: onAuthenticationSucceeded(DEVICE_CREDENTIAL)");
+        check(service.getLastAuthenticationTime(0, CRED) > 0,
+                "getLastAuthenticationTime: the credential confirmation is recorded");
+        check(service.getLastAuthenticationTime(0, WEAK) == -1L,
+                "getLastAuthenticationTime: no fingerprint confirmation yet");
         check(r.unlinks == 1, "the finished session unlinks from the client");
         backend.complete(0, WindowsHelloBackend.VERIFIED);
         host.drain();
@@ -407,7 +428,7 @@ public final class AuthServiceContracts {
         service.authenticate(new Token(), 0x1234L, 0, r, "com.example.bank", prompt(CRED));
         host.drain();
         check(backend.requests.isEmpty() && r.calls.equals(List.of("error(1,1,0)")),
-                "a keystore-bound request (operationId) is never confirmed: HW_UNAVAILABLE");
+                "a keystore-bound request is refused without prompting");
         backend.verifyThrows = new IllegalStateException("no window");
         r = new Receiver("d");
         start(r, new Token(), prompt(CRED));
@@ -965,9 +986,474 @@ public final class AuthServiceContracts {
         check(events.isEmpty() && host.pending() == 0, "no prompt or callback came out of these calls");
     }
 
+
+    // --- the fingerprint reader (ADR 0100; test double) ------------------------------------
+
+    static FakeFingerprint reader;
+
+    static void freshReader(boolean secure, int availability) {
+        fresh(secure, true);
+        reader = new FakeFingerprint();
+        reader.availability = availability;
+        service = new AuthService(host, new DeviceCredential(backend, WINDOWS_11), reader);
+        host.granted.add(AuthService.USE_BIOMETRIC_INTERNAL);
+        host.granted.add(AuthService.SET_BIOMETRIC_DIALOG_ADVANCED);
+    }
+
+    static void fingerprint() throws Exception {
+        freshReader(false, WindowsFingerprintBackend.AVAILABLE);
+        check(service.canAuthenticate("p", 0, WEAK) == 0, "reader, enrolled: BIOMETRIC_WEAK is SUCCESS");
+        check(service.canAuthenticate("p", 0, STRONG) == 12,
+                "reader is Class 2: BIOMETRIC_STRONG is NO_HARDWARE (12)");
+        check(service.canAuthenticate("p", 0, WEAK | CRED) == 0, "WEAK|CREDENTIAL, unsecured: SUCCESS through the reader");
+        check(service.canAuthenticate("p", 0, STRONG | CRED) == 11,
+                "STRONG|CREDENTIAL, unsecured: NONE_ENROLLED (11) — the reader is too weak, no credential enrolled");
+        check(service.hasEnrolledBiometrics(0, "p"), "hasEnrolledBiometrics: the reader has the user's finger");
+        check("res:fingerprint_app_setting_name".equals(String.valueOf(service.getButtonLabel(0, "p", WEAK))),
+                "Strings: WEAK label is the fingerprint's");
+        check("res:fingerprint_or_screen_lock_dialog_default_subtitle".equals(
+                String.valueOf(service.getPromptMessage(0, "p", WEAK | CRED))),
+                "Strings: WEAK|CREDENTIAL message is fingerprint-or-screen-lock");
+        check(service.getButtonLabel(0, "p", STRONG) == null,
+                "Strings: STRONG label is null — the reader is too weak for the request");
+        check("res:screen_lock_app_setting_name".equals(String.valueOf(service.getSettingName(0, "p", STRONG | CRED))),
+                "Strings: STRONG|CREDENTIAL falls back to the lock screen name");
+
+        freshReader(false, WindowsFingerprintBackend.NOT_ENROLLED);
+        check(service.canAuthenticate("p", 0, WEAK) == 11, "reader, nothing enrolled: NONE_ENROLLED (11)");
+        check(!service.hasEnrolledBiometrics(0, "p"), "hasEnrolledBiometrics: false without a finger");
+        check("res:fingerprint_app_setting_name".equals(String.valueOf(service.getButtonLabel(0, "p", WEAK))),
+                "Strings: the fingerprint label also before enrollment, as AOSP");
+        Receiver r = new Receiver("n");
+        start(r, new Token(), prompt(WEAK));
+        host.drain();
+        check(r.calls.equals(List.of("error(2,11,0)")) && reader.requests.isEmpty(),
+                "not enrolled: onError(TYPE_FINGERPRINT, NO_BIOMETRICS), no prompt");
+
+        freshReader(false, WindowsFingerprintBackend.NO_HARDWARE);
+        check(service.canAuthenticate("p", 0, WEAK) == 12, "no reader: NO_HARDWARE");
+        freshReader(false, WindowsFingerprintBackend.FAILED);
+        check(service.canAuthenticate("p", 0, WEAK) == 1, "reader failing: HW_UNAVAILABLE");
+
+        // Success, after fingers that did not match.
+        freshReader(false, WindowsFingerprintBackend.AVAILABLE);
+        r = new Receiver("f");
+        PromptInfo info = prompt(WEAK);
+        info.negativeButtonText = "Use password";
+        start(r, new Token(), info);
+        host.drain();
+        check(reader.requests.size() == 1 && backend.requests.isEmpty(), "WEAK: one fingerprint prompt, no Windows Hello");
+        WindowsFingerprintBackend.Request q = reader.requests.get(0);
+        check(q.uid == 10123 && q.pid == 4321 && "com.example.bank".equals(q.packageName)
+                && "Sign in".equals(q.title) && "Bank".equals(q.subtitle)
+                && "Confirm it's you".equals(q.description) && "Use password".equals(q.negativeText)
+                && !q.credentialAllowed, "the prompt carries the caller and the app's texts, no credential");
+        reader.fail(0);
+        reader.fail(0);
+        check(r.calls.isEmpty(), "failed attempts are posted, not delivered on the reader's thread");
+        host.drain();
+        check(r.calls.equals(List.of("failed", "failed")), "each finger that did not match: onAuthenticationFailed");
+        reader.complete(0, WindowsFingerprintBackend.VERIFIED);
+        host.drain();
+        check(r.calls.equals(List.of("failed", "failed", "succeeded(2)")),
+                "a match: onAuthenticationSucceeded(AUTHENTICATION_RESULT_TYPE_BIOMETRIC)");
+        check(service.getLastAuthenticationTime(0, WEAK) > 0,
+                "getLastAuthenticationTime: the fingerprint match is recorded");
+        check(service.getLastAuthenticationTime(0, CRED) == -1L,
+                "getLastAuthenticationTime: no credential confirmation yet");
+        check(service.getLastAuthenticationTime(0, STRONG) == -1L,
+                "getLastAuthenticationTime: no Strong authentication exists");
+        check(r.unlinks == 1, "the finished fingerprint session unlinks from the client");
+        reader.complete(0, WindowsFingerprintBackend.VERIFIED);
+        reader.fail(0);
+        host.drain();
+        check(r.calls.size() == 3, "late reader events for a finished request are dropped");
+
+        int[][] outcomes = {{WindowsFingerprintBackend.USER_CANCELED, 10},
+                {WindowsFingerprintBackend.NOT_FOREGROUND, 10}, {WindowsFingerprintBackend.FAILED, 1}};
+        String[] names = {"closed by the user: USER_CANCELED", "owner not in the foreground: USER_CANCELED",
+                "reader failure: HW_UNAVAILABLE"};
+        for (int i = 0; i < outcomes.length; i++) {
+            freshReader(false, WindowsFingerprintBackend.AVAILABLE);
+            r = new Receiver("o");
+            start(r, new Token(), prompt(WEAK));
+            host.drain();
+            reader.complete(0, outcomes[i][0]);
+            host.drain();
+            check(r.calls.equals(List.of("error(2," + outcomes[i][1] + ",0)")), names[i]);
+        }
+
+        freshReader(false, WindowsFingerprintBackend.AVAILABLE);
+        r = new Receiver("neg");
+        start(r, new Token(), prompt(WEAK));
+        host.drain();
+        reader.complete(0, WindowsFingerprintBackend.NEGATIVE);
+        host.drain();
+        check(r.calls.equals(List.of("dismissed(2)")), "negative button: onDialogDismissed(DISMISSED_REASON_NEGATIVE)");
+
+        // Lockout: this prompt and the next ones for 30 s, unless the credential is allowed.
+        freshReader(true, WindowsFingerprintBackend.AVAILABLE);
+        r = new Receiver("l");
+        start(r, new Token(), prompt(WEAK));
+        host.drain();
+        reader.complete(0, WindowsFingerprintBackend.LOCKOUT);
+        host.drain();
+        check(r.calls.equals(List.of("error(2,7,0)")), "too many fingers: onError(TYPE_FINGERPRINT, LOCKOUT)");
+        Receiver again = new Receiver("l2");
+        start(again, new Token(), prompt(WEAK));
+        host.drain();
+        check(again.calls.equals(List.of("error(2,7,0)")) && reader.requests.size() == 1,
+                "locked out: a new WEAK prompt fails with LOCKOUT, the reader is not asked");
+        check(service.canAuthenticate("p", 0, WEAK) == 0, "locked out: canAuthenticate still SUCCESS, as on Android");
+        Receiver both = new Receiver("l3");
+        start(both, new Token(), prompt(WEAK | CRED));
+        host.drain();
+        check(both.calls.isEmpty() && backend.requests.size() == 1 && reader.requests.size() == 1,
+                "locked out, credential allowed and secure: straight to Windows Hello");
+
+        // The prompt's "use PIN": Windows Hello's device credential.
+        freshReader(true, WindowsFingerprintBackend.AVAILABLE);
+        r = new Receiver("pin");
+        start(r, new Token(), prompt(WEAK | CRED));
+        host.drain();
+        check(reader.requests.size() == 1 && reader.requests.get(0).credentialAllowed && backend.requests.isEmpty(),
+                "WEAK|CREDENTIAL, secured: the fingerprint prompt offers the credential");
+        reader.complete(0, WindowsFingerprintBackend.USE_CREDENTIAL);
+        host.drain();
+        check(backend.requests.size() == 1 && r.calls.isEmpty(), "use PIN: Windows Hello starts, the session continues");
+        reader.complete(0, WindowsFingerprintBackend.VERIFIED);
+        host.drain();
+        check(r.calls.isEmpty(), "a reader result after switching to the credential is dropped");
+        backend.complete(0, WindowsHelloBackend.VERIFIED);
+        host.drain();
+        check(r.calls.equals(List.of("succeeded(1)")), "then Windows Hello: onAuthenticationSucceeded(DEVICE_CREDENTIAL)");
+
+        freshReader(false, WindowsFingerprintBackend.AVAILABLE);
+        r = new Receiver("np");
+        start(r, new Token(), prompt(WEAK | CRED));
+        host.drain();
+        check(!reader.requests.get(0).credentialAllowed, "unsecured: the prompt does not offer a credential");
+
+        // The app cancels; the client dies; a keystore operation.
+        freshReader(false, WindowsFingerprintBackend.AVAILABLE);
+        r = new Receiver("c");
+        Token token = new Token();
+        long id = start(r, token, prompt(WEAK));
+        host.drain();
+        service.cancelAuthentication(token, "com.example.bank", id);
+        host.drain();
+        check(reader.cancels.get() == 1 && r.calls.equals(List.of("error(2,5,0)")),
+                "cancelAuthentication: the reader's prompt closes, onError(TYPE_FINGERPRINT, CANCELED)");
+        reader.complete(0, WindowsFingerprintBackend.CANCELED);
+        host.drain();
+        check(r.calls.size() == 1, "the reader's own CANCELED afterwards is dropped");
+
+        freshReader(false, WindowsFingerprintBackend.AVAILABLE);
+        r = new Receiver("d");
+        start(r, new Token(), prompt(WEAK));
+        host.drain();
+        r.die();
+        host.drain();
+        check(reader.cancels.get() == 1 && r.calls.isEmpty(), "client death: the prompt closes, no callback");
+
+        freshReader(false, WindowsFingerprintBackend.AVAILABLE);
+        r = new Receiver("k");
+        service.authenticate(new Token(), 77L, 0, r, "com.example.bank", prompt(STRONG));
+        host.drain();
+        check(reader.requests.isEmpty() && r.calls.equals(List.of("error(2,12,0)")),
+                "a keystore operation asking STRONG: insufficient strength, no prompt");
+        r = new Receiver("k2");
+        service.authenticate(new Token(), 77L, 0, r, "com.example.bank", prompt(WEAK));
+        host.drain();
+        check(reader.requests.isEmpty() && r.calls.equals(List.of("error(2,1,0)")),
+                "a keystore operation asking WEAK is refused without prompting");
+    }
+
+    // --- refusal of unsupported key binding and Strong capabilities -------------------
+
+    static void tokens() throws Exception {
+        // Without a TPM the reader stays Class 2, even after a match.
+        freshReader(false, WindowsFingerprintBackend.AVAILABLE);
+        check(service.canAuthenticate("p", 0, STRONG) == 12,
+                "BIOMETRIC_STRONG is NO_HARDWARE (12)");
+        Receiver r = new Receiver("w");
+        start(r, new Token(), prompt(WEAK));
+        host.drain();
+        reader.complete(0, WindowsFingerprintBackend.VERIFIED);
+        host.drain();
+        check(r.calls.equals(List.of("succeeded(2)")), "a WEAK match still succeeds");
+        check(service.getLastAuthenticationTime(0, WEAK) > 0,
+                "the WEAK match is recorded");
+        check(service.getLastAuthenticationTime(0, STRONG) == -1L,
+                "a WEAK match never answers a STRONG request");
+        r = new Receiver("w2");
+        service.authenticate(new Token(), 77L, 0, r, "com.example.bank", prompt(WEAK));
+        host.drain();
+        check(reader.requests.size() == 1 && r.calls.equals(List.of("error(2,1,0)")),
+                "an operationId request is refused even after authentication");
+
+        // A TPM protects storage; it does not establish a per-operation authorization.
+        freshReader(false, WindowsFingerprintBackend.AVAILABLE);
+        check(service.canAuthenticate("p", 0, STRONG) == 12, "BIOMETRIC_STRONG remains unavailable");
+        check(service.canAuthenticate("p", 0, WEAK) == 0, "BIOMETRIC_WEAK is SUCCESS");
+        check(service.getButtonLabel(0, "p", STRONG) == null,
+                "no STRONG fingerprint label is advertised");
+        check(service.getLastAuthenticationTime(0, STRONG) == -1L,
+                "no Strong authentication before a match");
+        r = new Receiver("s");
+        start(r, new Token(), prompt(STRONG));
+        host.drain();
+        check(reader.requests.isEmpty() && r.calls.equals(List.of("error(2,12,0)")),
+                "a STRONG prompt is refused before consulting the reader");
+        r = new Receiver("weak-unbound");
+        start(r, new Token(), prompt(WEAK));
+        host.drain();
+        reader.complete(0, WindowsFingerprintBackend.VERIFIED);
+        host.drain();
+        check(r.calls.equals(List.of("succeeded(2)")), "an ordinary WEAK match still succeeds");
+        check(service.getLastAuthenticationTime(0, STRONG) == -1L,
+                "an ordinary match is never recorded as STRONG");
+        check(service.getLastAuthenticationTime(0, WEAK) > 0,
+                "the ordinary WEAK match time remains observable");
+        // No prior confirmation or storage provider can turn a CryptoObject into an
+        // enforceable key operation. Both biometric and credential paths refuse it.
+        freshReader(false, WindowsFingerprintBackend.AVAILABLE);
+        r = new Receiver("s2");
+        service.authenticate(new Token(), 77L, 0, r, "com.example.bank", prompt(STRONG));
+        host.drain();
+        check(reader.requests.isEmpty() && r.calls.equals(List.of("error(2,12,0)")),
+                "a STRONG operationId request is refused without a native verification");
+        check(service.getLastAuthenticationTime(0, STRONG) == -1L,
+                "a refused key-bound request records no authentication");
+
+        // The device credential, same rule.
+        fresh(true, true);
+        r = new Receiver("c0");
+        service.authenticate(new Token(), 99L, 0, r, "com.example.bank", prompt(CRED));
+        host.drain();
+        check(backend.requests.isEmpty() && r.calls.equals(List.of("error(1,1,0)")),
+                "a credential operationId request is refused without prompting");
+        check(service.getLastAuthenticationTime(0, CRED) == -1L,
+                "a refused credential operation records no authentication");
+        Receiver ordinary = new Receiver("ordinary-credential");
+        start(ordinary, new Token(), prompt(CRED));
+        host.drain();
+        Receiver bound = new Receiver("bound-during-ordinary");
+        service.authenticate(new Token(), 99L, 0, bound, "com.example.bank", prompt(CRED));
+        host.drain();
+        check(backend.cancels.get() == 0 && ordinary.calls.isEmpty()
+                        && bound.calls.equals(List.of("error(1,1,0)")),
+                "a refused key-bound request leaves an ordinary pending confirmation intact");
+        backend.complete(0, WindowsHelloBackend.VERIFIED);
+        host.drain();
+        check(ordinary.calls.equals(List.of("succeeded(1)")), "ordinary credential confirmation still succeeds");
+        check(service.getLastAuthenticationTime(0, CRED) > 0,
+                "the credential confirmation is recorded");
+    }
+
+    static final class LegacyReceiver implements IFingerprintServiceReceiver {
+        final List<String> calls = new ArrayList<>();
+        public void onError(int error, int vendor) { calls.add("error(" + error + ")"); }
+        public void onAuthenticationFailed() { calls.add("failed"); }
+        public void onAuthenticationSucceeded(Fingerprint fingerprint, int user, boolean strong) {
+            calls.add("succeeded(" + strong + ")");
+        }
+    }
+
+    static void drainLegacyStart() throws Exception {
+        long deadline = System.nanoTime() + 3_000_000_000L;
+        while (host.pending() == 0 && System.nanoTime() < deadline) Thread.sleep(5);
+        host.drain();
+    }
+
+    static void sharedReaderLockout() throws Exception {
+        // Ordinary active requests, with only the reader event and clock boundaries doubled.
+        // Each API can report lockout; accumulated failed-match events use the same path.
+        for (int source = 0; source < 3; source++) {
+            freshReader(true, WindowsFingerprintBackend.AVAILABLE);
+            SystemClock.testNow = 1000;
+            FingerprintService legacy = new FingerprintService(host, reader, service);
+            Receiver modern = new Receiver("shared");
+            LegacyReceiver old = new LegacyReceiver();
+            start(modern, new Token(), prompt(WEAK));
+            host.drain();
+            legacy.authenticate(new Token(), 0L, old, new FingerprintAuthenticateOptions());
+            drainLegacyStart();
+            check(reader.requests.size() == 2, "both ordinary APIs have an active reader request");
+            if (reader.requests.size() != 2) continue;
+
+            List<String> expectedModern = new ArrayList<>();
+            List<String> expectedLegacy = new ArrayList<>();
+            if (source < 2) {
+                reader.complete(source, WindowsFingerprintBackend.LOCKOUT);
+            } else {
+                for (int i = 0; i < AuthService.MAX_FAILED_ATTEMPTS; i++) {
+                    reader.fail(i % 2);
+                    (i % 2 == 0 ? expectedModern : expectedLegacy).add("failed");
+                }
+            }
+            expectedModern.add("error(2,7,0)");
+            expectedLegacy.add("error(7)");
+            host.drain();
+            check(modern.calls.equals(expectedModern) && old.calls.equals(expectedLegacy),
+                    "shared lockout terminates both active requests exactly once, source=" + source);
+            check(reader.cancels.get() == 2 && modern.unlinks == 1,
+                    "shared lockout cancels each verifier and unlinks the modern receiver");
+            check(service.readerLockedOut() && service.getLastAuthenticationTime(0, WEAK) == -1L,
+                    "lockout records no authentication");
+
+            reader.complete(0, WindowsFingerprintBackend.VERIFIED);
+            reader.complete(1, WindowsFingerprintBackend.VERIFIED);
+            reader.fail(0);
+            reader.fail(1);
+            host.drain();
+            check(modern.calls.equals(expectedModern) && old.calls.equals(expectedLegacy)
+                            && service.readerLockedOut()
+                            && service.getLastAuthenticationTime(0, WEAK) == -1L,
+                    "late callbacks from ended reader requests leave lockout and terminal results intact");
+
+            LegacyReceiver pending = new LegacyReceiver();
+            legacy.authenticate(new Token(), 0L, pending, new FingerprintAuthenticateOptions());
+            drainLegacyStart();
+            check(pending.calls.equals(List.of("error(7)")) && reader.requests.size() == 2,
+                    "a legacy request settling during lockout never starts the reader");
+            Receiver credential = new Receiver("credential-during-lockout");
+            start(credential, new Token(), prompt(WEAK | CRED));
+            host.drain();
+            backend.complete(0, WindowsHelloBackend.VERIFIED);
+            host.drain();
+            check(credential.calls.equals(List.of("succeeded(1)")) && service.readerLockedOut(),
+                    "the independent device credential remains usable without clearing reader lockout");
+
+            SystemClock.testNow = 1000 + AuthService.LOCKOUT_MS - 1;
+            host.post(service::recordReaderLockout);
+            host.drain();
+            Receiver before = new Receiver("before-expiry");
+            start(before, new Token(), prompt(WEAK));
+            host.drain();
+            check(before.calls.equals(List.of("error(2,7,0)")) && reader.requests.size() == 2,
+                    "the reader is unavailable until the original lockout deadline");
+            SystemClock.testNow++;
+            Receiver after = new Receiver("after-expiry");
+            start(after, new Token(), prompt(WEAK));
+            host.drain();
+            check(reader.requests.size() == 3,
+                    "repeated lockout notification does not extend the deadline; a new request can start");
+            if (reader.requests.size() == 3) {
+                reader.complete(2, WindowsFingerprintBackend.VERIFIED);
+                host.drain();
+                check(after.calls.equals(List.of("succeeded(2)")) && !service.readerLockedOut()
+                                && service.getLastAuthenticationTime(0, WEAK) == SystemClock.testNow,
+                        "a new ordinary request after expiry can confirm and record its time");
+            }
+        }
+        SystemClock.testNow = -1;
+    }
+
+    static void legacyFingerprint() throws Exception {
+        freshReader(false, WindowsFingerprintBackend.AVAILABLE);
+        FingerprintService legacy = new FingerprintService(host, reader, service);
+        LegacyReceiver bound = new LegacyReceiver();
+        long id = legacy.authenticate(new Token(), 71L, bound, new FingerprintAuthenticateOptions());
+        check(id > 0 && bound.calls.isEmpty(), "legacy key-bound rejection is posted after returning");
+        host.drain();
+        check(bound.calls.equals(List.of("error(1)")) && reader.requests.isEmpty(),
+                "legacy CryptoObject is refused without starting WinBio");
+
+        LegacyReceiver ordinary = new LegacyReceiver();
+        legacy.authenticate(new Token(), 0L, ordinary, new FingerprintAuthenticateOptions());
+        drainLegacyStart();
+        check(reader.requests.size() == 1, "ordinary legacy fingerprint reaches the verifier");
+        if (reader.requests.size() == 1) {
+            reader.complete(0, WindowsFingerprintBackend.VERIFIED);
+            host.drain();
+            check(ordinary.calls.equals(List.of("succeeded(false)")),
+                    "legacy success never reports STRONG");
+            check(service.getLastAuthenticationTime(0, STRONG) == -1L,
+                    "legacy match never records a STRONG authentication");
+        }
+    }
+
+    static void nativeReleaseOwnership() throws Exception {
+        int probes = FingerprintNative.probes;
+        WindowsFingerprint features = WindowsFingerprint.create();
+        check(features != null && features.availability() == WindowsFingerprintBackend.AVAILABLE
+                && WindowsFingerprint.create() != null && FingerprintNative.probes == probes + 1,
+                "package discovery and service registration share one reader probe");
+        ProtectedRuntime.protectedMode = true;
+        check(WindowsFingerprint.create() == null, "warm cache cannot bypass desktop binding");
+        FingerprintNative.desktopBound = true;
+        check(WindowsFingerprint.create() != null, "verified desktop binding allows WinBio");
+        FingerprintNative.desktopBound = false;
+        check(WindowsFingerprint.create() == null, "losing desktop binding prevents reader discovery");
+        ProtectedRuntime.protectedMode = false;
+        for (boolean earlierCancel : new boolean[] {false, true}) {
+            FingerprintNative.Call call = FingerprintNative.prepare();
+            CountDownLatch completed = new CountDownLatch(1);
+            AtomicInteger outcome = new AtomicInteger(-100);
+            WindowsFingerprint wrapper = WindowsFingerprint.create();
+            check(wrapper != null, "production fingerprint wrapper loads the declared JNI boundary");
+            WindowsFingerprintBackend.Verification verification = wrapper.verify(
+                    new WindowsFingerprintBackend.Request(1000, 1234, "fixture", "", "", "", "", false),
+                    new WindowsFingerprintBackend.Listener() {
+                        public void onFailedAttempt() { outcome.set(-101); }
+                        public void onResult(int result) { outcome.set(result); completed.countDown(); }
+                    });
+            Thread cancel = new Thread(verification::cancel);
+            cancel.setDaemon(true);
+            try {
+                if (earlierCancel) {
+                    cancel.start();
+                    check(call.cancelEntered.await(2, TimeUnit.SECONDS),
+                            "an earlier cancel is inside the JNI boundary");
+                }
+                call.terminal.countDown();
+                check(call.nextReturned.await(2, TimeUnit.SECONDS), "the real Session consumes its terminal event");
+                if (earlierCancel) {
+                    check(!call.releaseEntered.await(100, TimeUnit.MILLISECONDS),
+                            "release waits for the native cancel already using its handle");
+                    call.allowCancel.countDown();
+                    cancel.join(2000);
+                    check(!cancel.isAlive(), "the earlier cancel completes");
+                }
+                check(call.releaseEntered.await(2, TimeUnit.SECONDS),
+                        "the real Session begins native release after its terminal event");
+                Thread lateCancel = new Thread(verification::cancel);
+                lateCancel.setDaemon(true);
+                lateCancel.start();
+                lateCancel.join(1000);
+                check(!lateCancel.isAlive() && call.cancels.get() == (earlierCancel ? 1 : 0),
+                        "late cancellation is a no-op while native release is blocked");
+                check(completed.getCount() == 1, "the terminal callback still follows native release");
+            } finally {
+                call.terminal.countDown();
+                call.allowCancel.countDown();
+                call.allowRelease.countDown();
+            }
+            boolean finished = completed.await(2, TimeUnit.SECONDS);
+            check(finished && outcome.get() == WindowsFingerprintBackend.CANCELED
+                            && call.releases.get() == 1,
+                    "native state is released exactly once before the ordinary canceled result");
+            if (!finished) break;
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         unavailable();
         available();
+        fingerprint();
+        tokens();
+        legacyFingerprint();
+        sharedReaderLockout();
+        check(WindowsFingerprint.create() == null, "unknown process identity disables WinBio");
+        ProtectedRuntime.protectedMode = true;
+        check(WindowsFingerprint.create() == null, "never verify the private runtime account");
+        ProtectedRuntime.protectedMode = false;
+        try {
+            nativeReleaseOwnership();
+        } finally {
+            ProtectedRuntime.protectedMode = null;
+        }
         availability();
         protectedRuntimeCredential();
         windowsAvailabilityCache();
@@ -977,6 +1463,63 @@ public final class AuthServiceContracts {
         binderPermissions();
         System.out.println(checks + " checks, " + failures + " failures");
         if (failures != 0) System.exit(1);
+    }
+}
+
+// The only replacement for WindowsFingerprint's JNI declarations. Latches model
+// blocking native calls; no Windows API, sample, verification or key operation runs.
+final class FingerprintNative {
+    static boolean desktopBound;
+    static final class Call {
+        final long handle;
+        final CountDownLatch terminal = new CountDownLatch(1), nextReturned = new CountDownLatch(1);
+        final CountDownLatch cancelEntered = new CountDownLatch(1), allowCancel = new CountDownLatch(1);
+        final CountDownLatch releaseEntered = new CountDownLatch(1), allowRelease = new CountDownLatch(1);
+        final AtomicInteger cancels = new AtomicInteger(), releases = new AtomicInteger();
+        Call(long handle) { this.handle = handle; }
+    }
+    private static final Map<Long, Call> calls = new ConcurrentHashMap<>();
+    private static long nextHandle = 1;
+    private static volatile Call prepared;
+    static Call prepare() {
+        Call call = new Call(nextHandle++);
+        calls.put(call.handle, call);
+        prepared = call;
+        return call;
+    }
+    static int probes;
+    static int availability(int[] hr) {
+        ++probes;
+        hr[0] = 0;
+        return WindowsFingerprintBackend.AVAILABLE;
+    }
+    static long start() { return prepared.handle; }
+    static int next(long handle) {
+        Call call = calls.get(handle);
+        await(call.terminal);
+        call.nextReturned.countDown();
+        return WindowsFingerprintBackend.CANCELED;
+    }
+    static void cancel(long handle) {
+        Call call = calls.get(handle);
+        call.cancels.incrementAndGet();
+        call.cancelEntered.countDown();
+        await(call.allowCancel);
+    }
+    static void release(long handle) {
+        Call call = calls.get(handle);
+        call.releases.incrementAndGet();
+        call.releaseEntered.countDown();
+        await(call.allowRelease);
+        calls.remove(handle);
+    }
+    private static void await(CountDownLatch latch) {
+        try {
+            if (!latch.await(5, TimeUnit.SECONDS)) throw new AssertionError("JNI boundary gate timed out");
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(interrupted);
+        }
     }
 }
 
@@ -992,6 +1535,7 @@ final class Manifest {
 interface BiometricAuthenticator {
     int TYPE_NONE = 0;
     int TYPE_CREDENTIAL = 1;
+    int TYPE_FINGERPRINT = 1 << 1;
 }
 
 interface BiometricConstants {
@@ -1027,6 +1571,8 @@ interface Authenticators {
 
 final class BiometricPrompt {
     static final int AUTHENTICATION_RESULT_TYPE_DEVICE_CREDENTIAL = 1;
+    static final int AUTHENTICATION_RESULT_TYPE_BIOMETRIC = 2;
+    static final int DISMISSED_REASON_NEGATIVE = 2;
 }
 
 final class BiometricEnrollmentStatusInternal {
@@ -1035,7 +1581,7 @@ final class BiometricEnrollmentStatusInternal {
 final class PromptInfo {
     int authenticators;
     boolean deviceCredentialAllowed, internal;
-    CharSequence title, subtitle, description;
+    CharSequence title, subtitle, description, negativeButtonText;
     int getAuthenticators() { return authenticators; }
     boolean isDeviceCredentialAllowed() { return deviceCredentialAllowed; }
     boolean requiresTestOrInternalPermission() { return false; }
@@ -1044,6 +1590,7 @@ final class PromptInfo {
     CharSequence getTitle() { return title; }
     CharSequence getSubtitle() { return subtitle; }
     CharSequence getDescription() { return description; }
+    CharSequence getNegativeButtonText() { return negativeButtonText; }
 }
 
 class RemoteException extends Exception {
@@ -1093,10 +1640,21 @@ interface IInvalidationCallback {
 
 final class UserHandle {
     static int getCallingUserId() { return 0; }
+    static int getUserId(int uid) { return uid / 100000; }
+}
+
+final class SystemClock {
+    // The lockout contracts advance only this boundary, never the production algorithm.
+    static long testNow = -1;
+    static long elapsedRealtime() { return testNow >= 0 ? testNow : System.nanoTime() / 1_000_000; }
 }
 
 final class ProtectedRuntime {
-    static boolean enabled() { throw new UnsatisfiedLinkError("host has no startup identity"); }
+    static Boolean protectedMode;
+    static boolean enabled() {
+        if (protectedMode == null) throw new UnsatisfiedLinkError("host has no startup identity");
+        return protectedMode;
+    }
 }
 
 final class SystemServer {
@@ -1176,6 +1734,36 @@ interface IAuthService extends IInterface {
     }
 }
 
+// Legacy fingerprint AIDL/data boundaries; real service logic is inserted below.
+final class Fingerprint {
+    Fingerprint(CharSequence name, int id, long deviceId) {}
+}
+final class FingerprintSensorPropertiesInternal {}
+final class FingerprintAuthenticateOptions {
+    String getOpPackageName() { return "com.example.bank"; }
+}
+interface IFingerprintServiceReceiver {
+    void onError(int error, int vendor) throws RemoteException;
+    void onAuthenticationFailed() throws RemoteException;
+    void onAuthenticationSucceeded(Fingerprint fingerprint, int user, boolean strong) throws RemoteException;
+}
+interface IFingerprintService {
+    class Default {
+        public boolean isHardwareDetectedDeprecated(String p, String a) { return false; }
+        public boolean hasEnrolledFingerprintsDeprecated(int u, String p, String a) { return false; }
+        public List<Fingerprint> getEnrolledFingerprints(int u, String p, String a) { return null; }
+        public List<FingerprintSensorPropertiesInternal> getSensorPropertiesInternal(String p) { return null; }
+        public long authenticate(IBinder t, long operation, IFingerprintServiceReceiver r,
+                FingerprintAuthenticateOptions o) { return 0; }
+        public void cancelAuthentication(IBinder t, String p, String a, long id) {}
+    }
+}
+
+// PRODUCTION_LEGACY_FINGERPRINT
+
+// PRODUCTION_WINDOWS_FINGERPRINT
+
+// PRODUCTION_FINGERPRINT
 final class Activity {
     static final int RESULT_CANCELED = 0;
     static final int RESULT_OK = -1;

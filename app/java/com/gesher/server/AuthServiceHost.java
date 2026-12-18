@@ -86,6 +86,21 @@ final class AuthServiceHost implements AuthService.Host {
             case "config_biometric_prompt_ui_package":
                 return res.getString(
                         com.android.internal.R.string.config_biometric_prompt_ui_package);
+            // BiometricManager.Strings for the fingerprint reader (ADR 0100).
+            case "fingerprint_app_setting_name":
+                return res.getString(com.android.internal.R.string.fingerprint_app_setting_name);
+            case "fingerprint_or_screen_lock_app_setting_name":
+                return res.getString(
+                        com.android.internal.R.string.fingerprint_or_screen_lock_app_setting_name);
+            case "fingerprint_dialog_default_subtitle":
+                return res.getString(
+                        com.android.internal.R.string.fingerprint_dialog_default_subtitle);
+            case "fingerprint_or_screen_lock_dialog_default_subtitle":
+                return res.getString(com.android.internal.R.string
+                        .fingerprint_or_screen_lock_dialog_default_subtitle);
+            // The legacy FingerprintManager prompt's button (FingerprintService).
+            case "cancel":
+                return res.getString(com.android.internal.R.string.cancel);
             default:
                 throw new IllegalArgumentException("auth string " + name);
         }

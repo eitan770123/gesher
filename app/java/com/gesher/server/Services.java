@@ -426,12 +426,14 @@ public final class Services {
                         (permission, pid, uid) -> am.checkPermission(permission, pid, uid)
                                 == android.content.pm.PackageManager.PERMISSION_GRANTED));
         services.put(Context.TRUST_SERVICE, trust.asBinder());
-        // auth: BiometricManager and BiometricPrompt. AOSP registers it on every device; no
-        // biometric sensor, the device credential as trust reports it, confirmed by
-        // Windows Hello. The activity manager answers ACTION_CONFIRM_DEVICE_CREDENTIAL
-        // with the same confirmation.
-        AuthService auth = new AuthService(
-                new AuthServiceHost(am, atm, pm, trust.asInterface()), credential);
+        // Both biometric APIs share one WinBio reader and lockout. Credential
+        // confirmation retains the runtime's existing identity restrictions.
+        AuthServiceHost authHost = new AuthServiceHost(am, atm, pm, trust.asInterface());
+        WindowsFingerprint reader = WindowsFingerprint.create();
+        AuthService auth = new AuthService(authHost, credential, reader);
+        services.put(Context.FINGERPRINT_SERVICE, StandIn.of(
+                android.hardware.fingerprint.IFingerprintService.class,
+                new FingerprintService(authHost, reader, auth)).asBinder());
         services.put(Context.AUTH_SERVICE, StandIn.of(
                 android.hardware.biometrics.IAuthService.class, auth).asBinder());
         atm.setAuthService(auth);

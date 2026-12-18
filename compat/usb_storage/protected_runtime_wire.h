@@ -31,7 +31,7 @@ inline bool ValidInstallationOwner(std::basic_string_view<Character> owner) {
 enum class Operation : uint32_t {
   kSpawn = 1, kStatus, kKill, kGrantBlock, kRevokeBlock, kInitialize, kSpawnCommand, kSignal,
   kUsbObservation, kArchiveLegacyKeys, kStopInstallation, kRevokeInstallation, kRestoreInstallation, kSpawnCompiler, kRetireInstallation,
-  kEnrollFork, kPrepareIsolation, kCommitIsolation, kResolveDesktopProxy, kOpenControlPanel, kDesktopProcessAlive, kRefreshDesktopResources
+  kEnrollFork, kPrepareIsolation, kCommitIsolation, kResolveDesktopProxy, kOpenControlPanel, kDesktopProcessAlive, kRefreshDesktopResources, kLiveApp
 };
 // A route only. The service creates its first instance and authenticates the
 // exact child object proven by the admitted parent; guessing the name grants

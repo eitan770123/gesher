@@ -270,6 +270,7 @@ int register_gesher_speech_recognition(JNIEnv* env);  // speech_recognition_jni.
 int register_gesher_hello(JNIEnv* env);  // hello_jni.cc
 int register_gesher_nfc(JNIEnv* env);  // nfc/nfc_jni.cc
 int register_gesher_share(JNIEnv* env);  // share_jni.cc
+int register_gesher_fingerprint(JNIEnv* env);  // winbio_jni.cc
 
 int register_gesher_devices(JNIEnv* env) {
   register_gesher_sensors(env);
@@ -284,6 +285,7 @@ int register_gesher_devices(JNIEnv* env) {
   register_gesher_hello(env);
   register_gesher_nfc(env);
   register_gesher_share(env);
+  register_gesher_fingerprint(env);
   RegisterGesherNatives(env, "com/gesher/server/WindowsCamera", gWindowsCameraMethods,
                         NELEM(gWindowsCameraMethods));
   RegisterGesherNatives(env, "com/gesher/server/WindowsLocation", gWindowsLocationMethods,

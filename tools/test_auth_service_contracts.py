@@ -2,17 +2,15 @@
 """Run the production auth (IAuthService) contracts of ADR 0091 on a host JVM.
 
 The Android and system-server boundaries are stand-ins with android-16.0.0_r4's
-constant values; AuthService, WindowsHello, WindowsHelloBackend, DeviceCredential,
-ConfirmCredential and OwnerWatch are compiled unchanged apart from their package,
-imports and public class visibility; StandIn, the dispatch the service's Binder
-uses, is compiled the same way. Tests cover the sensor-less AOSP answers with
-no Windows Hello backend, and, with an isolated test double only, the
-device-credential confirmation outcomes, cancellation, replacement, client death
-and callback ordering; the one availability decision (natives, Windows build
-22000, Windows Hello's answer at start and now) behind canAuthenticate, prompts
-and the confirm-credential intent; that intent's results; when a prompt's
-owner counts as having left the foreground; and AOSP's permission on every
-IAuthService method through the Binder-facing path.
+constant values; AuthService, FingerprintService and the backend interfaces are compiled unchanged apart
+from their package, imports, boundary type qualification and public class visibility;
+StandIn, the dispatch the service's Binder uses, is compiled the same way. Tests cover the
+sensor-less AOSP answers with no backend, and, with isolated backend doubles,
+ordinary confirmation outcomes, refusal of unsupported key binding and Strong claims,
+cancellation, replacement, client death and callback ordering. No Windows/WinBio or
+hardware-backed authentication is exercised.
+WindowsFingerprint's Java ownership is also exercised with only its JNI methods replaced
+by declared blocking boundary doubles; its Session implementation is unchanged.
 Use --source-ref to run the contracts against another revision of the sources.
 """
 from __future__ import annotations
@@ -27,6 +25,13 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = {
+    "// PRODUCTION_WINDOWS_FINGERPRINT": ("app/java/com/gesher/server/WindowsFingerprint.java",
+                                        "final class WindowsFingerprint", "final class WindowsFingerprint"),
+    "// PRODUCTION_LEGACY_FINGERPRINT": ("app/java/com/gesher/server/FingerprintService.java",
+                                       "public final class FingerprintService", "final class FingerprintService"),
+    "// PRODUCTION_FINGERPRINT": ("app/java/com/gesher/server/WindowsFingerprintBackend.java",
+                                  "public interface WindowsFingerprintBackend",
+                                  "interface WindowsFingerprintBackend"),
     "// PRODUCTION_WINDOWS_HELLO": ("app/java/com/gesher/server/WindowsHello.java",
                                     "final class WindowsHello", "final class WindowsHello"),
     "// PRODUCTION_BACKEND": ("app/java/com/gesher/server/WindowsHelloBackend.java",
@@ -65,6 +70,23 @@ def main() -> None:
         # StandIn's extension signatures use fully qualified Android boundary types.
         source = source.replace("android.os.Parcel", "Parcel").replace(
             "android.os.RemoteException", "RemoteException")
+        if marker == "// PRODUCTION_WINDOWS_FINGERPRINT":
+            # Replace JNI declarations only; verify, Session.run and cancel stay production code.
+            declarations = {
+                "boolean nativeBindDesktop()": "return FingerprintNative.desktopBound;",
+                "int nativeAvailability(int[] hr)": "return FingerprintNative.availability(hr);",
+                "long nativeStart(int pid, String title, String subtitle,\n"
+                "            String description, String negativeText, boolean credentialAllowed, int[] out)":
+                    "return FingerprintNative.start();",
+                "int nativeNext(long handle)": "return FingerprintNative.next(handle);",
+                "void nativeCancel(long handle)": "FingerprintNative.cancel(handle);",
+                "void nativeRelease(long handle)": "FingerprintNative.release(handle);",
+            }
+            for declaration, body in declarations.items():
+                old = "private static native " + declaration + ";"
+                if source.count(old) != 1:
+                    raise SystemExit(f"{relative}: expected one JNI declaration {declaration}")
+                source = source.replace(old, "private static " + declaration + " { " + body + " }")
         if public not in source:
             raise SystemExit(f"{relative}: expected '{public}'")
         harness = harness.replace(marker, source.replace(public, private, 1))

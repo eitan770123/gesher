@@ -1343,6 +1343,14 @@ public final class PackageManagerService extends IPackageManager.Default {
         addLocationFeatures(FEATURES, WindowsLocation.hasGnssReceiver());
         try {
             addSecureLockScreenFeature(FEATURES, DeviceCredential.system().supported());
+            WindowsFingerprint reader = WindowsFingerprint.create();
+            if (reader != null) {
+                int state = reader.availability();
+                if (state == WindowsFingerprintBackend.AVAILABLE
+                        || state == WindowsFingerprintBackend.NOT_ENROLLED) {
+                    addFeature(FEATURES, PackageManager.FEATURE_FINGERPRINT);
+                }
+            }
         } catch (LinkageError e) {
             // No runtime natives (a host JVM loading the class): no verifier to report.
         }

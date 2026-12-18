@@ -537,6 +537,14 @@ public final class UiMessages {
             case "android_window_options": value = lang.equals("he") ? "\u05d7\u05dc\u05d5\u05e0\u05d5\u05ea" : "Windows"; break;
             case "android_open_notifications": value = lang.equals("he") ? "\u05e4\u05ea\u05d9\u05d7\u05ea \u05d4\u05d2\u05d3\u05e8\u05d5\u05ea \u05d4\u05d4\u05ea\u05e8\u05d0\u05d5\u05ea" : "Open notification settings"; break;
             case "android_protected_notifications": value = lang.equals("he") ? "\u05ea\u05e6\u05d5\u05d2\u05ea \u05d4\u05d4\u05ea\u05e8\u05d0\u05d5\u05ea \u05d1\u05de\u05d7\u05e9\u05d1 \u05de\u05e0\u05d5\u05d4\u05dc\u05ea \u05d1\u05d4\u05d2\u05d3\u05e8\u05d5\u05ea Windows. \u05d4\u05e8\u05e9\u05d0\u05d5\u05ea \u05d4\u05d0\u05e4\u05dc\u05d9\u05e7\u05e6\u05d9\u05d5\u05ea \u05d1\u05d2\u05e9\u05e8 \u05e0\u05e9\u05d0\u05e8\u05d5\u05ea \u05e0\u05e4\u05e8\u05d3\u05d5\u05ea." : "Windows manages desktop notifications. App permissions in Gesher are separate."; break;
+            case "fingerprint_window_title": value = lang.equals("he") ? "\u05d2\u05e9\u05e8 \u2014 \u05d8\u05d1\u05d9\u05e2\u05ea \u05d0\u05e6\u05d1\u05e2" : "Gesher \u2014 fingerprint"; break;
+            case "fingerprint_touch": value = lang.equals("he") ? "\u05d2\u05e2 \u05d1\u05d7\u05d9\u05d9\u05e9\u05df \u05d8\u05d1\u05d9\u05e2\u05ea \u05d4\u05d0\u05e6\u05d1\u05e2" : "Touch the fingerprint sensor"; break;
+            case "fingerprint_not_recognized": value = lang.equals("he") ? "\u05dc\u05d0 \u05d6\u05d5\u05d4\u05d4. \u05e0\u05e1\u05d4 \u05e9\u05d5\u05d1." : "Not recognized. Try again."; break;
+            case "fingerprint_bad_capture": value = lang.equals("he") ? "\u05d4\u05e8\u05dd \u05d0\u05ea \u05d4\u05d0\u05e6\u05d1\u05e2 \u05d5\u05d2\u05e2 \u05e9\u05d5\u05d1 \u05d1\u05d7\u05d9\u05d9\u05e9\u05df." : "Lift your finger and touch the sensor again."; break;
+            case "fingerprint_verified": value = lang.equals("he") ? "\u05d0\u05d5\u05de\u05ea" : "Verified"; break;
+            case "fingerprint_lockout": value = lang.equals("he") ? "\u05d9\u05d5\u05ea\u05e8 \u05de\u05d3\u05d9 \u05e0\u05d9\u05e1\u05d9\u05d5\u05e0\u05d5\u05ea. \u05e0\u05e1\u05d4 \u05e9\u05d5\u05d1 \u05de\u05d0\u05d5\u05d7\u05e8 \u05d9\u05d5\u05ea\u05e8." : "Too many attempts. Try again later."; break;
+            case "fingerprint_use_credential": value = lang.equals("he") ? "\u05e9\u05d9\u05de\u05d5\u05e9 \u05d1-PIN" : "Use PIN"; break;
+            case "fingerprint_cancel": value = lang.equals("he") ? "\u05d1\u05d9\u05d8\u05d5\u05dc" : "Cancel"; break;
             default: throw new IllegalArgumentException("Unknown UI text: " + key);
         }
         // Replace in one pass: user data containing {1} is never a template.
