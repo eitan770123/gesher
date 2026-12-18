@@ -99,9 +99,18 @@ public final class AuthService extends IAuthService.Default {
     private static final int CREDENTIAL_NOT_ENROLLED = 9;
     private static final int MANDATORY_BIOMETRIC_UNAVAILABLE_ERROR = 13;
 
-    /** The reader has no key-operation binding; storage wrapping does not make it STRONG. */
+    /**
+     * The fingerprint reader's strength (ADR 0098, ADR 0099 phase 2): Class 2
+     * (BIOMETRIC_WEAK) on a machine without a TPM, Class 3 (BIOMETRIC_STRONG) when the
+     * machine has one. The sensor is STRONG only when a match can release a
+     * hardware-bound key: phase 1 wraps the keystore's keys in the TPM, and phase 2
+     * releases an auth-bound key only with a fresh auth token. Without a TPM there is
+     * no hardware-bound key, so the sensor stays Class 2 and a request that needs
+     * STRONG finds it insufficient.
+     */
     private int fingerprintStrength() {
-        return Authenticators.BIOMETRIC_WEAK;
+        return mHost.isTpmAvailable() ? Authenticators.BIOMETRIC_STRONG
+                : Authenticators.BIOMETRIC_WEAK;
     }
     /** AOSP's fingerprint timed lockout (LockoutFrameworkImpl): 30 s after it is hit. */
     static final long LOCKOUT_MS = 30_000;
