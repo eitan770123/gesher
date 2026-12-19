@@ -27,6 +27,7 @@
 #include "touchpad_pinch.h"
 #include "drop_target.h"
 #include "window_frame.h"
+#include "flat_caption.h"
 #include "../../locale/ui_locale.h"
 #include <gesher/binder_endpoint.h>
 #include <gesher/drop_mount.h>
@@ -412,6 +413,7 @@ void Window::Run(std::wstring title, int width, int height) {
                               GetModuleHandleW(nullptr), this);
   const DWORD create_error = hwnd == nullptr ? GetLastError() : 0;
   if (hwnd != nullptr && !popup_) {
+    window_presentation::PreferNativeCaption(hwnd);
     // GetSystemMenu creates the window's mutable menu on first use. Initialize
     // it on its own UI thread before publishing the HWND to desktop observers;
     // an external observer must only borrow the already-created native menu.
@@ -833,6 +835,9 @@ intptr_t Window::HandleMessage(unsigned msg, uintptr_t wparam, intptr_t lparam) 
   e.time_ms = GetMessageTime();
   intptr_t popup_result = 0;
   if (HandlePopupMessage(msg, wparam, lparam, &popup_result)) return popup_result;
+  LRESULT caption_result = 0;
+  if (hwnd && !popup_ && window_presentation::CaptionMouse(hwnd, msg, wparam, lparam, &caption_result))
+    return caption_result;
   switch (msg) {
     case WM_APP:
       DestroyWindow(hwnd);
@@ -870,22 +875,33 @@ intptr_t Window::HandleMessage(unsigned msg, uintptr_t wparam, intptr_t lparam) 
     case WM_NCHITTEST:
       if (popup_) return -1;
       return window_presentation::FrameMessage(hwnd, msg, wparam, lparam);
+    case WM_SETTEXT:
+    case WM_SETICON:
+      // During CreateWindowEx the HWND has not yet been published to Window.
+      if (!hwnd || popup_ || !window_presentation::ClassicFrame(hwnd)) return -1;
+      [[fallthrough]];
     case WM_NCPAINT:
     case WM_NCACTIVATE: {
-      if (popup_) return -1;
+      if (!hwnd || popup_) return -1;
       LRESULT r = DefWindowProcW(hwnd, msg, wparam, lparam);
+      window_presentation::PaintFlatCaption(hwnd);
       PaintBackBar(hwnd);
       return r;
     }
+    case WM_THEMECHANGED:
+    case WM_DWMCOMPOSITIONCHANGED:
     case WM_SYSCOLORCHANGE:
     case WM_SETTINGCHANGE:
-      if (!popup_) PaintBackBar(hwnd);
+      if (hwnd && !popup_) {
+        window_presentation::PreferNativeCaption(hwnd);
+        RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
+      }
       return -1;
     case WM_NCDESTROY:
       RemovePropW(hwnd, kRtlFrameProp);
       return -1;
     case WM_NCMOUSEMOVE:
-      if (popup_) return -1;
+      if (popup_ || !hwnd) return -1;
       if (wparam == static_cast<WPARAM>(window_presentation::kHitBack)) {
         TRACKMOUSEEVENT track = {sizeof track, TME_LEAVE | TME_NONCLIENT, hwnd, 0};
         TrackMouseEvent(&track);
@@ -893,9 +909,18 @@ intptr_t Window::HandleMessage(unsigned msg, uintptr_t wparam, intptr_t lparam) 
       } else {
         SetBackState(hwnd, 0);
       }
+      if ((wparam == HTMINBUTTON || wparam == HTMAXBUTTON || wparam == HTCLOSE) &&
+          window_presentation::ClassicFrame(hwnd)) {
+        TRACKMOUSEEVENT track = {sizeof track, TME_LEAVE | TME_NONCLIENT, hwnd, 0};
+        TrackMouseEvent(&track);
+        window_presentation::PaintFlatCaption(hwnd, static_cast<int>(wparam));
+        return 0;
+      }
+      window_presentation::PaintFlatCaption(hwnd);
       return -1;
     case WM_NCMOUSELEAVE:
       if (popup_) return -1;
+      window_presentation::PaintFlatCaption(hwnd);
       SetBackState(hwnd, 0);
       return -1;
     case WM_NCLBUTTONDOWN:

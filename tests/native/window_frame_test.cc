@@ -1,6 +1,7 @@
 // Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0
 // Real Win32 frame helpers on a never-displayed private desktop; no Android VM.
 #include "../../compat/hwui/window/window_frame.h"
+#include "../../compat/hwui/window/flat_caption.h"
 #include <cstdio>
 #include <initializer_list>
 namespace view = gesher::window_presentation;
@@ -24,6 +25,23 @@ int main() {
   WNDCLASSW wc{}; wc.lpfnWndProc = Proc; wc.hInstance = GetModuleHandleW(nullptr);
   wc.lpszClassName = L"GesherFrameFixture";
   if (!RegisterClassW(&wc)) return 2;
+  for (int dpi : {96, 144, 192}) for (bool rtl : {false, true}) {
+    view::CaptionLayout layout;
+    const int top = MulDiv(32, dpi, 96);
+    const int width = MulDiv(360, dpi, 96);
+    Check(layout.LayoutButtons(width, top, dpi, rtl), "caption fits");
+    Check(layout.Hit({rtl ? 2 : width - 2, top / 2}) == HTCLOSE, "close on trailing edge");
+    const int hits[] = {HTMINBUTTON, HTMAXBUTTON, HTCLOSE};
+    for (int i = 0; i < 3; ++i) {
+      const RECT r = layout.buttons[i];
+      Check(r.right - r.left == MulDiv(46, dpi, 96), "caption target scales with DPI");
+      Check(layout.Hit({r.left, top / 2}) == hits[i] &&
+            layout.Hit({r.right - 1, top / 2}) == hits[i], "painted button matches hit area");
+      Check(layout.Hit({r.left, top}) == HTNOWHERE, "caption leaves Android input alone");
+    }
+    Check(layout.Hit({width / 2, top / 2}) == HTNOWHERE, "title remains draggable");
+    Check(!layout.LayoutButtons(50, top, dpi, rtl), "use native controls for tiny frames");
+  }
   for (bool popup : {false, true}) {
     auto frame = view::BuildInitialFrame(popup, 360, 640);
     Check(frame.style == (popup ? WS_POPUP : WS_OVERLAPPEDWINDOW), "initial style");
@@ -33,7 +51,10 @@ int main() {
         nullptr, nullptr, wc.hInstance, nullptr);
     Check(hwnd != nullptr, "create real window");
     if (!hwnd) continue;
-    if (!popup) GesherSetNonclientRtl(hwnd, TRUE);
+    if (!popup) {
+      view::PreferNativeCaption(hwnd);
+      GesherSetNonclientRtl(hwnd, TRUE);
+    }
     for (const SIZE size : {SIZE{360,640}, SIZE{800,600}, SIZE{1,1}}) {
       RECT bounds = view::ClientFrameRect(hwnd, popup, size.cx, size.cy);
       SetWindowPos(hwnd, nullptr, 0, 0, bounds.right-bounds.left, bounds.bottom-bounds.top,
